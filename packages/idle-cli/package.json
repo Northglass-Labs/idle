@@ -64,7 +64,7 @@
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "build": "shx rm -rf dist && tsc --noEmit && pkgroll",
+    "build": "shx rm -rf dist && tsc --noEmit && pkgroll && node scripts/inlined-runtime.cjs --write-notices dist/THIRD-PARTY-NOTICES.txt",
     "test": "$npm_execpath run build && cross-env IDLE_RUN_LIVE_AGENT_INTEGRATION=0 vitest run",
     "test:unit": "$npm_execpath run build && vitest run --project=unit",
     "test:integration": "$npm_execpath run build && cross-env IDLE_RUN_LIVE_AGENT_INTEGRATION=0 vitest run --project=integration-empty --project=integration-authenticated",
@@ -122,11 +122,10 @@
     "ps-list": "^8.1.1",
     "qrcode-terminal": "^0.12.0",
     "react": "^19.2.0",
-    "socket.io-client": "^4.8.1",
     "shell-quote": "^1.11.0",
     "tmp": "^0.2.5",
     "tweetnacl": "^1.0.3",
-    "ws": "^8.21.0",
+    "ws": "^8.23.0",
     "zod": "^4.6.6"
   },
   "devDependencies": {
@@ -141,6 +140,7 @@
     "eslint-config-prettier": "^10",
     "pkgroll": "^2.14.2",
     "shx": "^0.3.3",
+    "socket.io-client": "^4.8.1",
     "ts-node": "^10",
     "tsx": "^4.20.6",
     "typescript": "5.9.3",
