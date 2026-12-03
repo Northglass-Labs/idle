@@ -14,6 +14,9 @@ jobs:
     timeout-minutes: 10
     outputs:
       registry-update: ${{ steps.dependabot.outputs.registry-update }}
+      update-name: ${{ steps.dependabot.outputs.update-name }}
+      update-from: ${{ steps.dependabot.outputs.update-from }}
+      update-to: ${{ steps.dependabot.outputs.update-to }}
     steps:
       # pull_request_target deliberately keeps this checkout on the trusted
       # base repository. The pull-request tree is fetched only as Git objects
@@ -67,10 +70,13 @@ jobs:
       # tree, which is what the private publication scan and its approval
       # guard, so such an update skips that job (a skipped job reports success
       # for the required check). It counts only when GitHub records that
-      # Dependabot opened the pull request and pushed this head, every commit
-      # in the range is Dependabot's own (the trusted metadata guard), and the
-      # range changes nothing else. A person's push, a reopen or an edit, a
-      # merge commit, or any other path keeps the scan and its approval.
+      # Dependabot opened the pull request and pushed this head, and the
+      # trusted check-dependabot-update.mjs finds one commit of Dependabot's
+      # own whose signed message (never the editable title) describes a single
+      # patch or minor update, changing only yarn.lock and workspace manifests
+      # that resolve and name nothing outside the npm registry. A person's push,
+      # a reopen or an edit, a major update, or any other path keeps the scan
+      # and its approval.
       - name: Recognize a Dependabot registry update
         id: dependabot
         if: >-
@@ -87,21 +93,11 @@ jobs:
           set -euo pipefail
           [[ "$BASE_SHA" =~ ^[a-f0-9]{40,64}$ ]]
           [[ "$HEAD_SHA" =~ ^[a-f0-9]{40,64}$ ]]
-          registry_update=false
-          if node scripts/check-public-git-metadata.mjs --dependabot-only "$BASE_SHA" "$HEAD_SHA"; then
-            registry_update=true
-            changed=0
-            while IFS= read -r -d '' path; do
-              changed=$((changed + 1))
-              if [[ "$path" != yarn.lock && ! "$path" =~ ^packages/[^/]+/package\.json$ ]]; then
-                registry_update=false
-              fi
-            done < <(git diff --name-only -z --no-renames "$BASE_SHA" "$HEAD_SHA" --)
-            if (( changed == 0 )); then
-              registry_update=false
-            fi
+          if verdict="$(node scripts/check-dependabot-update.mjs "$BASE_SHA" "$HEAD_SHA")"; then
+            jq -r '"registry-update=true", "update-name=\(.name)", "update-from=\(.from)", "update-to=\(.to)"' <<< "$verdict" >> "$GITHUB_OUTPUT"
+          else
+            echo "registry-update=false" >> "$GITHUB_OUTPUT"
           fi
-          echo "registry-update=$registry_update" >> "$GITHUB_OUTPUT"
 
   private-publication:
     needs: static-policy
@@ -162,3 +158,119 @@ jobs:
           [[ "$HEAD_SHA" =~ ^[a-f0-9]{40,64}$ ]]
           node scripts/opsec-boundary.mjs --require-private-policy --tree "$HEAD_SHA"
           node scripts/check-upstream-cruft.mjs --require-private-policy --tree "$HEAD_SHA"
+
+  # Turns GitHub's auto-merge on, or off, for a Dependabot pull request at
+  # every event on it, whoever caused it. On only when static policy
+  # recognized a registry update (above), an open Dependabot alert for the
+  # package is fixed by the new version (so it is a security update), the
+  # same npm user published both versions, and the repository allows
+  # auto-merge; GitHub then squash-merges the tested head, as a signed commit,
+  # once every required check has passed on an up-to-date branch. Off for
+  # anything else, such as a person's push or a failed check above. It runs no
+  # pull request code and checks nothing out.
+  dependabot-auto-merge:
+    needs: static-policy
+    if: always() && github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # turn auto-merge on or off
+      pull-requests: write # turn auto-merge on or off
+      vulnerability-alerts: read # find the Dependabot alert the update fixes
+    steps:
+      - name: Decide whether the update may merge by itself
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          STATIC_POLICY: ${{ needs.static-policy.result }}
+          REGISTRY_UPDATE: ${{ needs.static-policy.outputs.registry-update }}
+          NAME: ${{ needs.static-policy.outputs.update-name }}
+          FROM: ${{ needs.static-policy.outputs.update-from }}
+          TO: ${{ needs.static-policy.outputs.update-to }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          hold() {
+            printf 'eligible=false\nreason=%s\n' "$1" >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+          [[ "$PR_NUMBER" =~ ^[0-9]+$ ]] || hold "the pull request number could not be read"
+          [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || hold "the head commit could not be read"
+          [[ "$STATIC_POLICY" == success && "$REGISTRY_UPDATE" == true ]] \
+            || hold "static policy did not recognize a Dependabot registry update"
+          version='^[0-9]+\.[0-9]+\.[0-9]+$'
+          [[ "$NAME" =~ ^[@a-z0-9._/-]+$ && "$FROM" =~ $version && "$TO" =~ $version ]] \
+            || hold "the update could not be read"
+
+          [[ "$(gh api "repos/$GH_REPO" --jq '.allow_auto_merge')" == true ]] \
+            || hold "auto-merge is off in the repository settings"
+
+          # A security update: an open Dependabot alert for the package that
+          # the new version fixes.
+          package="$(jq -rn --arg name "$NAME" '$name | @uri')"
+          alerts="$(mktemp)"
+          gh api --paginate "repos/$GH_REPO/dependabot/alerts?state=open&ecosystem=npm&package=$package&per_page=100" > "$alerts" \
+            || hold "the Dependabot alerts could not be read"
+          fixed="$(jq -s --arg to "$TO" '
+            def parts: split(".") | map(tonumber);
+            (add // []) | any(.[];
+              (.security_vulnerability.first_patched_version.identifier // "") as $fix
+              | ($fix | test("^[0-9]+\\.[0-9]+\\.[0-9]+$")) and (($fix | parts) <= ($to | parts)))
+          ' "$alerts")" || hold "the Dependabot alerts could not be read"
+          [[ "$fixed" == true ]] || hold "no open Dependabot alert for the package is fixed by the new version"
+
+          # The same npm user published both versions; a new releaser waits.
+          publisher() {
+            curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location --max-time 30 \
+              "https://registry.npmjs.org/$package/$1" | jq -r '._npmUser.name // empty'
+          }
+          before="$(publisher "$FROM")" || hold "the npm registry could not be read"
+          after="$(publisher "$TO")" || hold "the npm registry could not be read"
+          [[ -n "$before" && "$before" == "$after" ]] \
+            || hold "a different npm user published the new version"
+
+          printf 'eligible=true\nreason=%s\n' "a patch or minor security update from $FROM to $TO" >> "$GITHUB_OUTPUT"
+
+      - name: Turn on auto-merge for the tested head
+        if: steps.decide.outputs.eligible == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: gh pr merge "$PR_NUMBER" --repo "$GH_REPO" --auto --squash --match-head-commit "$HEAD_SHA"
+
+      - name: Turn off auto-merge for anything else
+        if: always() && steps.decide.outputs.eligible != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$PR_NUMBER" =~ ^[0-9]+$ ]]
+          if [[ "$(gh pr view "$PR_NUMBER" --repo "$GH_REPO" --json autoMergeRequest --jq '.autoMergeRequest != null')" == true ]]; then
+            gh pr merge "$PR_NUMBER" --repo "$GH_REPO" --disable-auto
+          fi
+
+      - name: Say what happened
+        if: always()
+        env:
+          ELIGIBLE: ${{ steps.decide.outputs.eligible }}
+          REASON: ${{ steps.decide.outputs.reason }}
+          DECIDE: ${{ steps.decide.outcome }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        shell: bash
+        run: |
+          if [[ "$ELIGIBLE" == true ]]; then
+            line="Auto-merge is on for $PR_URL ($REASON). GitHub merges it when every required check passes on an up-to-date branch."
+          elif [[ "$DECIDE" == success ]]; then
+            line="Auto-merge is off for $PR_URL ($REASON)."
+          else
+            line="Auto-merge is off for $PR_URL: the decision step ended $DECIDE; its log says why."
+          fi
+          printf '%s\n' "$line" >> "$GITHUB_STEP_SUMMARY"

@@ -20,16 +20,20 @@ and before any release.
 
 ## Dependency updates
 
-Dependabot opens security updates only; routine version updates are off. For
-an npm security update, [Dependabot auto-merge](../.github/workflows/dependabot-auto-merge.yml)
-turns on GitHub's auto-merge when the update is a patch or minor version that
-changes only `yarn.lock` and workspace `package.json` files, in commits
-Dependabot wrote. GitHub then squash-merges it, as a signed commit, once every
-required check has passed on a branch that is up to date with `main`. Such an
-update skips the private publication scan, as
-[UPSTREAM-SYNC.md](UPSTREAM-SYNC.md) explains; every other check runs. A major
-version, an update below 1.0 that npm's `^` range treats as breaking, any other
-file, or a person's commit waits for a maintainer.
+Dependabot opens security updates only; routine version updates are off. The
+[trusted policy workflow](../.github/workflows/upstream-policy.yml) decides, at
+every event on a Dependabot pull request, whether GitHub's auto-merge is on.
+It is on only when the trusted check (`scripts/check-dependabot-update.mjs`)
+finds one commit of Dependabot's own whose signed message (never the editable
+title) describes a single patch or minor npm update, changing only `yarn.lock`
+and workspace `package.json` files that resolve and name nothing outside the
+npm registry; when an open Dependabot alert for the package is fixed by the new
+version; and when the same npm user published both versions. GitHub then
+squash-merges the tested head, as a signed commit, once every required check
+has passed on a branch that is up to date with `main`. Such an update skips the
+private publication scan, as [UPSTREAM-SYNC.md](UPSTREAM-SYNC.md) explains;
+every other check runs. For anything else, including a person's push to the
+branch, auto-merge is turned off and the pull request waits for a maintainer.
 
 Dependabot rebases its pull request on a conflict but not when it is only
 behind `main`; comment `@dependabot rebase` on it then. A merge releases

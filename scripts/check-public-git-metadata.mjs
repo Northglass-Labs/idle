@@ -2,6 +2,8 @@
 
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { scanText } from './opsec-boundary.mjs';
 
 const CORPORATE_EMAIL = 'hello@northglass.io';
@@ -256,9 +258,40 @@ function isDependabotOwnCommit(commitId) {
   );
 }
 
+// Dependabot's own description of a single update, read from the signed commit
+// rather than from the pull request's title, which anyone with write access can
+// edit: exactly one "Bumps [name](url) from A to B." line with plain versions,
+// and an updated-dependencies block naming that one package at B.
+const DEPENDABOT_BUMP = /^Bumps \[([^\]\s]+)\]\([^()\s]*\) from v?(\d+)\.(\d+)\.(\d+) to v?(\d+)\.(\d+)\.(\d+)\.$/;
+
+function dependabotUpdate(message) {
+  const lines = message.split('\n');
+  const bumps = lines.filter((line) => line.startsWith('Bumps '));
+  const match = bumps.length === 1 ? DEPENDABOT_BUMP.exec(bumps[0]) : null;
+  if (!match) return null;
+  const [, name, ...parts] = match;
+  const [fromMajor, fromMinor, fromPatch, toMajor, toMinor, toPatch] = parts.map(Number);
+  const to = `${toMajor}.${toMinor}.${toPatch}`;
+  const names = lines.filter((line) => line.startsWith('- dependency-name: '));
+  const versions = lines.filter((line) => line.startsWith('  dependency-version: '));
+  if (names.length !== 1 || names[0] !== `- dependency-name: ${name}`) return null;
+  if (versions.length !== 1 || versions[0] !== `  dependency-version: ${to}`) return null;
+  // npm's ^ range treats a new major as breaking, a new minor below 1.0, and
+  // any new version below 0.1.
+  if (toMajor !== fromMajor) return null;
+  if (fromMajor === 0 && toMinor !== fromMinor) return null;
+  if (fromMajor === 0 && fromMinor === 0) return null;
+  if ((toMinor - fromMinor || toPatch - fromPatch) <= 0) return null;
+  return { name, from: `${fromMajor}.${fromMinor}.${fromPatch}`, to };
+}
+
 function dependabotOnly(commitIds) {
-  if (commitIds.length === 0 || !commitIds.every(isDependabotOwnCommit)) {
-    console.error('The range is not only Dependabot\'s own commits (metadata values suppressed)');
+  if (
+    commitIds.length !== 1 ||
+    !isDependabotOwnCommit(commitIds[0]) ||
+    !dependabotUpdate(parseObject(objectBytes('commit', commitIds[0])).message)
+  ) {
+    console.error('The range is not one Dependabot commit describing a patch or minor update (metadata values suppressed)');
     return 1;
   }
   const issues = [];
@@ -298,9 +331,13 @@ function main() {
   return usage();
 }
 
-try {
-  process.exitCode = main();
-} catch (error) {
-  console.error(error instanceof Error ? error.message : 'Public Git metadata check failed unexpectedly');
-  process.exitCode = 2;
+export { dependabotUpdate };
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  try {
+    process.exitCode = main();
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : 'Public Git metadata check failed unexpectedly');
+    process.exitCode = 2;
+  }
 }
