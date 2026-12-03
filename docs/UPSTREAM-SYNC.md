@@ -253,6 +253,23 @@ Protect `main` against direct pushes and require this check plus an independent
 maintainer approval. A pull request can modify its ordinary CI workflow, so the
 head-controlled public-hygiene job is not a substitute for the trusted check.
 
+The `private-publication` job, which receives the private policy key only after
+a maintainer approves its protected environment, is skipped for one kind of
+pull request: a Dependabot npm registry update. It counts as one only when
+GitHub records that Dependabot opened the pull request and pushed its head, and
+`node scripts/check-dependabot-update.mjs <base> <head>` finds exactly one
+commit of Dependabot's own (`check-public-git-metadata.mjs --dependabot-only`)
+whose signed message describes a single patch or minor update, changing nothing
+but `yarn.lock` and workspace `package.json` files, with every package resolved
+from the npm registry. Such an update is public registry data, so it cannot
+carry a private identity or host into the tree. Static policy and public hygiene
+still run on it. A person's push, a reopen or an edit, a major update, or any
+other path keeps the scan and its approval. The trusted workflow holds no
+token: auto-merge for such an update is armed by a separate workflow, as
+[DELIVERY.md](DELIVERY.md) explains. GitHub blocks `pull_request_target`
+in public repositories unless an Actions event policy allows it, so the
+repository needs one that allows it for this workflow.
+
 CI can reject unsafe metadata that it can see, but it cannot delete or rewrite
 GitHub-hosted pull-request refs. A history replacement must separately verify
 all hosted refs after the repository owner performs the cutover.

@@ -18,7 +18,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: yarn
@@ -63,7 +63,7 @@ jobs:
           gitleaks dir "${scan_args[@]}" "$tree"
           gitleaks git "${scan_args[@]}" --log-opts="--all" .
       - name: Verify release boundaries
-        run: node --test scripts/app-release-boundary.test.mjs scripts/check-upstream-cruft.test.mjs scripts/cli-env-boundary.test.mjs scripts/container-boundary.test.mjs scripts/dependency-patch-boundary.test.mjs scripts/dependency-update-boundary.test.mjs scripts/gitleaks-config-boundary.test.mjs scripts/media-metadata-boundary.test.mjs scripts/opsec-boundary.test.mjs scripts/platform-config-boundary.test.mjs scripts/publication-policy-boundary.test.mjs scripts/public-docs-contract.test.mjs scripts/public-git-metadata.test.mjs scripts/public-package-docs-contract.test.mjs scripts/public-product-boundary.test.mjs scripts/release-boundary.test.mjs scripts/repository-layout.test.mjs scripts/secret-scanning-boundary.test.mjs scripts/source-comment-hygiene.test.mjs scripts/verify-eas-archive.test.mjs scripts/verify-live-test-report.test.mjs scripts/verify-upstream-import.test.mjs
+        run: node --test scripts/app-release-boundary.test.mjs scripts/check-upstream-cruft.test.mjs scripts/cli-env-boundary.test.mjs scripts/container-boundary.test.mjs scripts/dependency-patch-boundary.test.mjs scripts/dependency-update-boundary.test.mjs scripts/dependabot-pipeline-boundary.test.mjs scripts/gitleaks-config-boundary.test.mjs scripts/media-metadata-boundary.test.mjs scripts/opsec-boundary.test.mjs scripts/platform-config-boundary.test.mjs scripts/publication-policy-boundary.test.mjs scripts/public-docs-contract.test.mjs scripts/public-git-metadata.test.mjs scripts/public-package-docs-contract.test.mjs scripts/public-product-boundary.test.mjs scripts/release-boundary.test.mjs scripts/repository-layout.test.mjs scripts/secret-scanning-boundary.test.mjs scripts/source-comment-hygiene.test.mjs scripts/verify-eas-archive.test.mjs scripts/verify-live-test-report.test.mjs scripts/verify-upstream-import.test.mjs
       - name: Verify complete change delta
         env:
           BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
