@@ -159,8 +159,34 @@ jobs:
           node scripts/opsec-boundary.mjs --require-private-policy --tree "$HEAD_SHA"
           node scripts/check-upstream-cruft.mjs --require-private-policy --tree "$HEAD_SHA"
 
-  # Turns GitHub's auto-merge on, or off, for a Dependabot pull request at
-  # every event on it, whoever caused it. On only when static policy
+  # At the start of every event on a Dependabot pull request, before static
+  # policy has looked at the new head, auto-merge goes off, so an earlier
+  # decision can never merge a head that has not been decided. The job below
+  # turns it back on, after static policy and after this job, only for an
+  # eligible head.
+  dependabot-auto-merge-hold:
+    if: github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write # turn auto-merge off
+      pull-requests: write # turn auto-merge off
+    steps:
+      - name: Turn auto-merge off until this head is decided
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$PR_NUMBER" =~ ^[0-9]+$ ]]
+          if [[ "$(gh pr view "$PR_NUMBER" --repo "$GH_REPO" --json autoMergeRequest --jq '.autoMergeRequest != null')" == true ]]; then
+            gh pr merge "$PR_NUMBER" --repo "$GH_REPO" --disable-auto
+          fi
+
+  # Turns GitHub's auto-merge back on, or leaves it off, for a Dependabot
+  # pull request at every event on it, whoever caused it. On only when static policy
   # recognized a registry update (above), an open Dependabot alert for the
   # package is fixed by the new version (so it is a security update), the
   # same npm user published both versions, and the repository allows
@@ -169,7 +195,7 @@ jobs:
   # anything else, such as a person's push or a failed check above. It runs no
   # pull request code and checks nothing out.
   dependabot-auto-merge:
-    needs: static-policy
+    needs: [static-policy, dependabot-auto-merge-hold]
     if: always() && github.event.pull_request.user.login == 'dependabot[bot]'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -186,6 +212,7 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           STATIC_POLICY: ${{ needs.static-policy.result }}
+          HOLD: ${{ needs.dependabot-auto-merge-hold.result }}
           REGISTRY_UPDATE: ${{ needs.static-policy.outputs.registry-update }}
           NAME: ${{ needs.static-policy.outputs.update-name }}
           FROM: ${{ needs.static-policy.outputs.update-from }}
@@ -199,6 +226,7 @@ jobs:
           }
           [[ "$PR_NUMBER" =~ ^[0-9]+$ ]] || hold "the pull request number could not be read"
           [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || hold "the head commit could not be read"
+          [[ "$HOLD" == success ]] || hold "the auto-merge hold for this event did not finish"
           [[ "$STATIC_POLICY" == success && "$REGISTRY_UPDATE" == true ]] \
             || hold "static policy did not recognize a Dependabot registry update"
           version='^[0-9]+\.[0-9]+\.[0-9]+$'

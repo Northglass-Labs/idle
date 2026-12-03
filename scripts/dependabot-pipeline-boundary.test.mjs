@@ -168,6 +168,13 @@ test('only one Dependabot commit with a patch or minor registry update of the lo
     updateMessage({ to: '1.2.0' }),
   );
   assert.equal(checkUpdate(lab, withManifest).status, 0);
+  const ranged = lab.commit(
+    { ...baseFiles, 'yarn.lock': lock('1.0.1'), 'packages/idle-cli/package.json': '{"dependencies":{"x":"^1.0.1","y":">=1.0.0 <2 || 2.x","z":"latest"}}\n' },
+    base,
+    dependabot,
+    bump,
+  );
+  assert.equal(checkUpdate(lab, ranged).status, 0, 'a range, an || and a dist-tag are registry versions');
 
   const refused = [
     ['another file', lab.commit({ ...baseFiles, 'yarn.lock': lock('1.0.1'), 'scripts/tool.mjs': 'export const x = 1;\n' }, base, dependabot, bump)],
@@ -180,6 +187,11 @@ test('only one Dependabot commit with a patch or minor registry update of the lo
     ['a lock from outside the registry', lab.commit({ ...baseFiles, 'yarn.lock': lock('1.0.1').replace('https://registry.yarnpkg.com/x/-/', 'https://example.test/') }, base, dependabot, bump)],
     ['a Git dependency', lab.commit({ ...baseFiles, 'yarn.lock': lock('1.0.1'), 'packages/idle-cli/package.json': '{"dependencies":{"x":"github:example/x"}}\n' }, base, dependabot, bump)],
     ['no change at all', lab.commit(baseFiles, base, dependabot, bump)],
+    ['a bare tarball path', lab.commit({ ...baseFiles, 'yarn.lock': lock('1.0.1'), 'packages/idle-cli/package.json': '{"dependencies":{"x":"evil.tgz"}}\n' }, base, dependabot, bump)],
+    ['a .tar.gz path', lab.commit({ ...baseFiles, 'yarn.lock': lock('1.0.1'), 'packages/idle-cli/package.json': '{"dependencies":{"x":"x-1.0.1.tar.gz"}}\n' }, base, dependabot, bump)],
+    ['an empty version', lab.commit({ ...baseFiles, 'yarn.lock': lock('1.0.1'), 'packages/idle-cli/package.json': '{"dependencies":{"x":""}}\n' }, base, dependabot, bump)],
+    ['a quoted resolved key from outside the registry', lab.commit({ ...baseFiles, 'yarn.lock': lock('1.0.1').replace('  resolved "https://registry.yarnpkg.com/x/-/', '  "resolved" "https://example.test/') }, base, dependabot, bump)],
+    ['an entry with no resolved line', lab.commit({ ...baseFiles, 'yarn.lock': `${lock('1.0.1')}\ny@^1.0.0:\n  version "1.0.0"\n` }, base, dependabot, bump)],
   ];
   for (const [label, head] of refused) {
     const result = checkUpdate(lab, head);
@@ -208,7 +220,13 @@ test('only one Dependabot commit with a patch or minor registry update of the lo
 test('auto-merge is decided in the trusted policy at every event on a Dependabot pull request', () => {
   const workflow = read(POLICY);
   const job = jobText(workflow, 'dependabot-auto-merge');
-  assert.match(job, /\n {4}needs: static-policy\n {4}if: always\(\) && github\.event\.pull_request\.user\.login == 'dependabot\[bot\]'\n/);
+  assert.match(job, /\n {4}needs: \[static-policy, dependabot-auto-merge-hold\]\n {4}if: always\(\) && github\.event\.pull_request\.user\.login == 'dependabot\[bot\]'\n/);
+  // At the start of every event, before any decision: auto-merge off.
+  const hold = jobText(workflow, 'dependabot-auto-merge-hold');
+  assert.doesNotMatch(hold, /\n {4}needs:/, 'the hold waits for nothing');
+  assert.match(hold, /\n {4}if: github\.event\.pull_request\.user\.login == 'dependabot\[bot\]'\n/);
+  assert.match(hold, /\n {4}permissions:\n {6}contents: write # turn auto-merge off\n {6}pull-requests: write # turn auto-merge off\n {4}steps:/);
+  assert.doesNotMatch(hold, /uses:|secrets\.|checkout/);
   assert.match(
     job,
     /\n {4}permissions:\n {6}contents: write # turn auto-merge on or off\n {6}pull-requests: write # turn auto-merge on or off\n {6}vulnerability-alerts: read # find the Dependabot alert the update fixes\n {4}steps:/,
@@ -238,6 +256,7 @@ const HEAD = 'a'.repeat(40);
 // (npm's registry) that answer from fixtures.
 function decide({
   staticPolicy = 'success',
+  hold = 'success',
   registryUpdate = 'true',
   name = 'ws',
   from = '8.22.0',
@@ -298,6 +317,7 @@ function decide({
       PR_NUMBER: '90',
       HEAD_SHA: HEAD,
       STATIC_POLICY: staticPolicy,
+      HOLD: hold,
       REGISTRY_UPDATE: registryUpdate,
       NAME: name,
       FROM: from,
@@ -321,6 +341,7 @@ test('only a recognized security update from the same npm publisher merges by it
 
   const held = [
     ['static policy failed', { staticPolicy: 'failure' }, /static policy/],
+    ['the hold did not finish', { hold: 'failure' }, /hold/],
     ['not a registry update', { registryUpdate: 'false' }, /static policy/],
     ['no update read', { to: '' }, /could not be read/],
     ['auto-merge switched off', { autoMerge: false }, /settings/],
@@ -339,8 +360,10 @@ test('only a recognized security update from the same npm publisher merges by it
   }
 });
 
-test('auto-merge is turned off whenever the head is not eligible', () => {
-  const step = jobSteps(read(POLICY), 'dependabot-auto-merge').find(candidate => stepName(candidate) === DISABLE);
+test('auto-merge is turned off at the start of every event, and whenever the head is not eligible', () => {
+  const holdStep = jobSteps(read(POLICY), 'dependabot-auto-merge-hold').find(candidate => stepName(candidate) === 'Turn auto-merge off until this head is decided');
+  assert.ok(holdStep, 'the hold step must exist');
+  for (const step of [holdStep, jobSteps(read(POLICY), 'dependabot-auto-merge').find(candidate => stepName(candidate) === DISABLE)])
   for (const [enabled, expectedCalls] of [[true, ['pr merge 90 --repo Northglass-Labs/idle --disable-auto']], [false, []]]) {
     const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'idle-dependabot-off-'));
     fs.writeFileSync(path.join(temp, 'gh'), [

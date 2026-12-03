@@ -32,8 +32,10 @@ version; and when the same npm user published both versions. GitHub then
 squash-merges the tested head, as a signed commit, once every required check
 has passed on a branch that is up to date with `main`. Such an update skips the
 private publication scan, as [UPSTREAM-SYNC.md](UPSTREAM-SYNC.md) explains;
-every other check runs. For anything else, including a person's push to the
-branch, auto-merge is turned off and the pull request waits for a maintainer.
+every other check runs. Auto-merge goes off at the start of every event on the
+pull request and comes back on only once the new head is decided eligible; for
+anything else, including a person's push to the branch, it stays off and the
+pull request waits for a maintainer.
 
 Dependabot rebases its pull request on a conflict but not when it is only
 behind `main`; comment `@dependabot rebase` on it then. A merge releases

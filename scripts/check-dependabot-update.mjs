@@ -5,7 +5,7 @@
 // describes a single patch or minor update of one package (the metadata
 // guard), changing only yarn.lock and workspace package.json files, whose lock
 // resolves every package from the npm registry and whose changed manifests
-// name only registry versions. Prints the update as one JSON line and exits 0,
+// name only registry versions (a semver range or a dist-tag). Prints the update as one JSON line and exits 0,
 // or names the reason category and exits 1. It reads the range's objects and
 // never checks out or runs pull request code.
 
@@ -18,10 +18,15 @@ const scriptDirectory = path.dirname(fileURLToPath(import.meta.url));
 const metadataGuard = path.join(scriptDirectory, 'check-public-git-metadata.mjs');
 const OBJECT_ID = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 const MANIFEST = /^packages\/[^/]+\/package\.json$/;
-const REGISTRY_RESOLVED = /^ {2}resolved "https:\/\/registry\.(?:yarnpkg\.com|npmjs\.org)\/[^"\s]+"$/;
-// A dependency that is not a registry version: a URL, a Git or file source, a
-// link, a workspace or alias protocol, or a GitHub shorthand.
-const NON_REGISTRY_SPEC = /^(?:[a-z][a-z0-9+.-]*:|git\b|github\b|file\b|link\b|\.{0,2}\/|~\/)|^[^@\s/][^\s/]*\/[^\s/]+$/i;
+// yarn.lock's resolved field, in either key form yarn can read, and the npm
+// registry URL every entry must resolve to.
+const RESOLVED_LINE = /^\s*(?:resolved|"resolved")\s+(.*)$/;
+const REGISTRY_URL = /^"https:\/\/registry\.(?:yarnpkg\.com|npmjs\.org)\/[^"\s]+"$/;
+// A registry version is a semver range or a dist-tag: no URL, protocol, path,
+// Git or GitHub shorthand (each needs a ':' or a '/'), and no tarball file,
+// which npm reads from a name ending in .tgz, .tar.gz or .tar.
+const REGISTRY_SPEC = /^[0-9A-Za-z.^~<>=*|+\- ]+$/;
+const TARBALL_SPEC = /\.(?:tgz|tar\.gz|tar)$/i;
 const DEPENDENCY_FIELDS = ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies'];
 const MAX_OBJECT_BYTES = 64 * 1024 * 1024;
 
@@ -54,10 +59,14 @@ function check(base, head) {
 
   const lock = git(['show', `${head}:yarn.lock`], { allowFailure: true });
   if (lock.status !== 0) return refuse('the lockfile could not be read');
-  const resolved = lock.stdout.split('\n').filter((line) => line.startsWith('  resolved '));
-  if (resolved.length === 0 || !resolved.every((line) => REGISTRY_RESOLVED.test(line))) {
-    return refuse('the lockfile resolves a package from outside the npm registry');
+  const entries = lock.stdout.split(/\n\s*\n/).filter((block) => block.trim() && !block.trim().startsWith('#'));
+  for (const entry of entries) {
+    const resolved = entry.split('\n').map((line) => RESOLVED_LINE.exec(line)).filter(Boolean);
+    if (resolved.length !== 1 || !REGISTRY_URL.test(resolved[0][1].trim())) {
+      return refuse('the lockfile has an entry that does not resolve from the npm registry');
+    }
   }
+  if (entries.length === 0) return refuse('the lockfile has no entries');
 
   for (const manifestPath of changed.filter((changedPath) => MANIFEST.test(changedPath))) {
     const shown = git(['show', `${head}:${manifestPath}`], { allowFailure: true });
@@ -69,7 +78,7 @@ function check(base, head) {
     }
     for (const field of DEPENDENCY_FIELDS) {
       for (const spec of Object.values(manifest?.[field] ?? {})) {
-        if (typeof spec !== 'string' || NON_REGISTRY_SPEC.test(spec.trim())) {
+        if (typeof spec !== 'string' || !REGISTRY_SPEC.test(spec) || TARBALL_SPEC.test(spec.trim())) {
           return refuse('a changed manifest names a dependency outside the npm registry');
         }
       }
