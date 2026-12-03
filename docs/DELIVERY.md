@@ -18,6 +18,27 @@ and before any release.
 | npm packages | Package tests in [Test All Packages](../.github/workflows/test-all.yml) | A maintainer-dispatched [npm publish](../.github/workflows/npm-publish.yml) run |
 | iOS app | App tests in [Test All Packages](../.github/workflows/test-all.yml) | A maintainer-dispatched [TestFlight](../.github/workflows/deploy-testflight.yml) run |
 
+## Dependency updates
+
+Dependabot opens security updates only; routine version updates are off. For
+an npm security update, [Dependabot auto-merge](../.github/workflows/dependabot-auto-merge.yml)
+turns on GitHub's auto-merge when the update is a patch or minor version that
+changes only `yarn.lock` and workspace `package.json` files, in commits
+Dependabot wrote. GitHub then squash-merges it, as a signed commit, once every
+required check has passed on a branch that is up to date with `main`. Such an
+update skips the private publication scan, as
+[UPSTREAM-SYNC.md](UPSTREAM-SYNC.md) explains; every other check runs. A major
+version, an update below 1.0 that npm's `^` range treats as breaking, any other
+file, or a person's commit waits for a maintainer.
+
+Dependabot rebases its pull request on a conflict but not when it is only
+behind `main`; comment `@dependabot rebase` on it then. A merge releases
+nothing: the surfaces above follow `main` only at their next release.
+
+Two repository settings make this work: **Allow auto-merge** must be on, and an
+Actions event policy must allow `pull_request_target` for the trusted policy
+workflow, which GitHub otherwise blocks in public repositories.
+
 ## Relay server
 
 For each pull request and push to `main` that touches the server, its wire

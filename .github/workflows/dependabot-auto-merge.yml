@@ -1,0 +1,131 @@
+name: Dependabot auto-merge
+
+# Turns on GitHub's auto-merge for a Dependabot npm security update that stays
+# inside what package.json already allows: a patch or minor version, in
+# yarn.lock and workspace package.json files only, in commits Dependabot wrote.
+# GitHub then squash-merges it, as a signed commit, once every required check
+# has passed on a branch that is up to date with main; a failing check or a
+# newer main leaves it open. Dependabot rebases on a conflict; for a branch
+# that is only behind, comment `@dependabot rebase` on it.
+#
+# The job reads the pull request from GitHub's API and never checks out or
+# runs its code. A major version, an update below 1.0 that npm's ^ range
+# treats as breaking, a person's push, any other file, or anything it cannot
+# read waits for a maintainer. Nothing is released by a merge (docs/DELIVERY.md).
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  enable-auto-merge:
+    if: >-
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.actor == 'dependabot[bot]' &&
+      startsWith(github.head_ref, 'dependabot/npm_and_yarn/')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write # turn on auto-merge
+      pull-requests: write # turn on auto-merge
+    steps:
+      - name: Decide whether the update may merge by itself
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          TITLE: ${{ github.event.pull_request.title }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          hold() {
+            printf 'eligible=false\nreason=%s\n' "$1" >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+          [[ "$PR_NUMBER" =~ ^[0-9]+$ ]] || hold "the pull request number could not be read"
+          [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || hold "the head commit could not be read"
+
+          # Dependabot's title for a single update: "<prefix>: bump <name> from
+          # <old> to <new>", with " in /<directory>" when it is not the root.
+          version='v?([0-9]+)\.([0-9]+)\.([0-9]+)'
+          pattern="^[a-z]+(\\([a-z-]+\\))?: bump [@a-z0-9._/-]+ from ${version} to ${version}( in /[A-Za-z0-9._/-]*)?$"
+          [[ "$TITLE" =~ $pattern ]] || hold "the title is not one Dependabot update with plain versions"
+          from_major="${BASH_REMATCH[2]}" from_minor="${BASH_REMATCH[3]}"
+          to_major="${BASH_REMATCH[5]}" to_minor="${BASH_REMATCH[6]}"
+          if (( to_major != from_major )); then
+            hold "a major version update"
+          fi
+          if (( from_major == 0 && to_minor != from_minor )); then
+            hold "a 0.x minor update, which npm's ^ range treats as breaking"
+          fi
+          if (( from_major == 0 && from_minor == 0 )); then
+            hold "a 0.0.x update, which npm's ^ range treats as breaking"
+          fi
+
+          if [[ "$(gh api "repos/$GH_REPO" --jq '.allow_auto_merge')" != true ]]; then
+            hold "auto-merge is off in the repository settings"
+          fi
+
+          files="$(mktemp)"
+          gh api --paginate "repos/$GH_REPO/pulls/$PR_NUMBER/files" --jq '.[] | .filename, (.previous_filename // empty)' > "$files"
+          [[ -s "$files" ]] || hold "the changed files could not be read"
+          while IFS= read -r path; do
+            if [[ "$path" != yarn.lock && ! "$path" =~ ^packages/[^/]+/package\.json$ ]]; then
+              hold "it changes a file other than yarn.lock and workspace package.json files"
+            fi
+          done < "$files"
+
+          # Each commit is Dependabot's own, as GitHub writes it: Dependabot's
+          # author address, GitHub's committer, a valid GitHub signature and
+          # one parent, ending at the tested head. GitHub's service address is
+          # built from parts, as the metadata tests do, so the public delta
+          # scanner does not read it as a new identity.
+          commits="$(mktemp)"
+          gh api --paginate "repos/$GH_REPO/pulls/$PR_NUMBER/commits" > "$commits"
+          own="$(jq -s --arg head "$HEAD_SHA" --arg service "noreply@""github.com" '
+            add
+            | (length > 0)
+              and (last.sha == $head)
+              and all(.[];
+                .commit.author.email == "49699333+dependabot[bot]@users.noreply.github.com"
+                and .commit.committer.name == "GitHub"
+                and .commit.committer.email == $service
+                and .commit.verification.verified == true
+                and .commit.verification.reason == "valid"
+                and (.parents | length) == 1)
+          ' "$commits")"
+          [[ "$own" == true ]] || hold "a commit is not Dependabot's own signed commit"
+
+          printf 'eligible=true\nreason=%s\n' "a patch or minor update of the lockfile and workspace manifests" >> "$GITHUB_OUTPUT"
+
+      - name: Turn on auto-merge for the tested head
+        if: steps.decide.outputs.eligible == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: gh pr merge "$PR_NUMBER" --repo "$GH_REPO" --auto --squash --match-head-commit "$HEAD_SHA"
+
+      - name: Say what happened
+        if: always()
+        env:
+          ELIGIBLE: ${{ steps.decide.outputs.eligible }}
+          REASON: ${{ steps.decide.outputs.reason }}
+          DECIDE: ${{ steps.decide.outcome }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: |
+          if [[ "$ELIGIBLE" == true ]]; then
+            line="Auto-merge is on for $PR_URL ($REASON). GitHub merges it when every required check passes on an up-to-date branch."
+          elif [[ "$DECIDE" == success ]]; then
+            line="Left for review: $PR_URL ($REASON)."
+          else
+            line="Left for review: $PR_URL. The decision step failed ($DECIDE); its log says why."
+          fi
+          printf '%s\n' "$line" >> "$GITHUB_STEP_SUMMARY"

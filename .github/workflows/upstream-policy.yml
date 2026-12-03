@@ -12,6 +12,8 @@ jobs:
   static-policy:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    outputs:
+      registry-update: ${{ steps.dependabot.outputs.registry-update }}
     steps:
       # pull_request_target deliberately keeps this checkout on the trusted
       # base repository. The pull-request tree is fetched only as Git objects
@@ -24,7 +26,7 @@ jobs:
         with:
           fetch-depth: 1
           persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
       - name: Inspect pull request objects with trusted base scripts
@@ -59,8 +61,51 @@ jobs:
           (( commit_count >= 1 && commit_count <= 4096 ))
           node scripts/verify-upstream-import.mjs --ci-range "$BASE_SHA" "$HEAD_SHA"
 
+      # A Dependabot npm update is registry data: yarn.lock and workspace
+      # package.json files, written by GitHub's Dependabot from public package
+      # metadata. It cannot carry a private identity or host into the public
+      # tree, which is what the private publication scan and its approval
+      # guard, so such an update skips that job (a skipped job reports success
+      # for the required check). It counts only when GitHub records that
+      # Dependabot opened the pull request and pushed this head, every commit
+      # in the range is Dependabot's own (the trusted metadata guard), and the
+      # range changes nothing else. A person's push, a reopen or an edit, a
+      # merge commit, or any other path keeps the scan and its approval.
+      - name: Recognize a Dependabot registry update
+        id: dependabot
+        if: >-
+          github.event.pull_request.user.login == 'dependabot[bot]' &&
+          github.actor == 'dependabot[bot]' &&
+          (github.event.action == 'opened' || github.event.action == 'synchronize') &&
+          startsWith(github.event.pull_request.head.ref, 'dependabot/npm_and_yarn/')
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          GIT_NO_LAZY_FETCH: '1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$BASE_SHA" =~ ^[a-f0-9]{40,64}$ ]]
+          [[ "$HEAD_SHA" =~ ^[a-f0-9]{40,64}$ ]]
+          registry_update=false
+          if node scripts/check-public-git-metadata.mjs --dependabot-only "$BASE_SHA" "$HEAD_SHA"; then
+            registry_update=true
+            changed=0
+            while IFS= read -r -d '' path; do
+              changed=$((changed + 1))
+              if [[ "$path" != yarn.lock && ! "$path" =~ ^packages/[^/]+/package\.json$ ]]; then
+                registry_update=false
+              fi
+            done < <(git diff --name-only -z --no-renames "$BASE_SHA" "$HEAD_SHA" --)
+            if (( changed == 0 )); then
+              registry_update=false
+            fi
+          fi
+          echo "registry-update=$registry_update" >> "$GITHUB_OUTPUT"
+
   private-publication:
     needs: static-policy
+    if: needs.static-policy.outputs.registry-update != 'true'
     environment: private-publication-review
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -73,7 +118,7 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
           ref: ${{ github.event.pull_request.base.sha }}
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
       - name: Fetch bounded pull request objects

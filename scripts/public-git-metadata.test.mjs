@@ -381,3 +381,57 @@ test('range scan rejects identity data hidden in auxiliary commit headers', () =
     assert.doesNotMatch(output, /PRIVATE_HEADER|personal\.invalid/i);
   });
 });
+
+// Writes a chain of exact commit objects on the fixture base, so each header
+// reaches the scanner byte for byte, and runs one mode over base..last.
+function runRawChain(mode, commits) {
+  return withRepo((root) => {
+    const base = git(root, ['rev-parse', 'HEAD']);
+    const tree = git(root, ['rev-parse', 'HEAD^{tree}']);
+    let head = base;
+    for (const {
+      authors = [DEPENDABOT_AUTHOR],
+      committers = [GITHUB_SERVICE_IDENTITY],
+      extraParents = [],
+      message,
+    } of commits) {
+      head = writeObject(root, 'commit', [
+        `tree ${tree}`,
+        `parent ${head}`,
+        ...extraParents.map(() => `parent ${base}`),
+        ...authors.map((author) => `author ${author} 1700000000 +0000`),
+        ...committers.map((committer) => `committer ${committer} 1700000000 +0000`),
+        '',
+        message,
+      ].join('\n'), { literally: true });
+    }
+    const result = run(root, [mode, base, head]);
+    return { status: result.status, output: `${result.stdout}\n${result.stderr}` };
+  });
+}
+
+test('only a range of Dependabot\'s own commits counts as a Dependabot update', () => {
+  const bump = ['chore(deps): bump x from 1.0.0 to 1.0.1', '', 'Bumps x.', '', DEPENDABOT_SIGN_OFF, ''].join('\n');
+  const own = { message: bump };
+  for (const commits of [[own], [own, own]]) {
+    const result = runRawChain('--dependabot-only', commits);
+    assert.equal(result.status, 0, result.output);
+    assert.match(result.output, /Dependabot's own/);
+  }
+
+  const privateEmail = ['owner', '@', 'personal.invalid'].join('');
+  const rejected = [
+    ['an empty range', []],
+    ['a person\'s commit after Dependabot\'s', [own, { authors: [CONTRIBUTOR], committers: [CONTRIBUTOR], message: 'fix: adjust the lock\n' }]],
+    ['Dependabot\'s author with a person as committer', [{ ...own, committers: [CONTRIBUTOR] }]],
+    ['GitHub\'s committer with a person as author', [{ ...own, authors: [CONTRIBUTOR] }]],
+    ['no Dependabot sign-off', [{ message: 'chore(deps): bump x from 1.0.0 to 1.0.1\n' }]],
+    ['a merge commit', [own, { ...own, extraParents: [1] }]],
+    ['an unapproved address beside the sign-off', [{ message: `${bump}Reported-by: PRIVATE_MARKER <${privateEmail}>\n` }]],
+  ];
+  for (const [label, commits] of rejected) {
+    const result = runRawChain('--dependabot-only', commits);
+    assert.notEqual(result.status, 0, label);
+    assert.doesNotMatch(result.output, /PRIVATE_MARKER|personal\.invalid/i, label);
+  }
+});

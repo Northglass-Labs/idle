@@ -17,6 +17,10 @@ concurrency:
 env:
   PUBLIC_SHA: ${{ inputs.sha }}
 
+# Each job is granted only what it needs.
+permissions:
+  contents: read
+
 jobs:
   build-and-submit:
     if: github.ref == 'refs/heads/main'
@@ -26,7 +30,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           # The untrusted manual input confirms the event commit; it never
           # selects what Actions checks out.
@@ -45,7 +49,7 @@ jobs:
           test "$(git rev-parse origin/main)" = "$PUBLIC_SHA"
           git merge-base --is-ancestor "$PUBLIC_SHA" origin/main
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: yarn
@@ -54,7 +58,7 @@ jobs:
       - run: yarn install --frozen-lockfile
 
       - name: Setup EAS
-        uses: expo/expo-github-action@c7b66a9c327a43a8fa7c0158e7f30d6040d2481e # v8
+        uses: expo/expo-github-action@c7b66a9c327a43a8fa7c0158e7f30d6040d2481e # v8.2.1
         with:
           eas-version: 20.5.1
 

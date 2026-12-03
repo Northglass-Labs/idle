@@ -234,19 +234,63 @@ function scan(commitIds) {
   return 0;
 }
 
+// A commit Dependabot pushed itself: one parent, Dependabot's exact author
+// header, GitHub's exact committer header, and Dependabot's exact sign-off.
+// Headers are self-asserted, so this is a shape check; the trusted workflow
+// pairs it with GitHub's record that Dependabot opened the pull request and
+// pushed this head.
+function isDependabotOwnCommit(commitId) {
+  const object = parseObject(objectBytes('commit', commitId));
+  const authors = [];
+  const committers = [];
+  let parents = 0;
+  for (const header of object.headers) {
+    if (header.key === 'author') authors.push(parseIdentity(header.value));
+    else if (header.key === 'committer') committers.push(parseIdentity(header.value));
+    else if (header.key === 'parent') parents += 1;
+  }
+  return (
+    parents === 1 &&
+    isGitHubWrittenDependabotCommit(authors, committers) &&
+    object.message.split('\n').includes(DEPENDABOT_SIGN_OFF)
+  );
+}
+
+function dependabotOnly(commitIds) {
+  if (commitIds.length === 0 || !commitIds.every(isDependabotOwnCommit)) {
+    console.error('The range is not only Dependabot\'s own commits (metadata values suppressed)');
+    return 1;
+  }
+  const issues = [];
+  for (const commitId of commitIds) scanCommit(commitId, issues);
+  scanRefs(new Set(commitIds), issues);
+  if (issues.length > 0) {
+    printIssues(issues);
+    return 1;
+  }
+  console.log(`every commit in the range is Dependabot's own (${commitIds.length})`);
+  return 0;
+}
+
+function rangeCommits(baseValue, headValue) {
+  const base = resolveCommit(baseValue);
+  const head = resolveCommit(headValue);
+  const result = git(['rev-list', '--reverse', `${base}..${head}`]);
+  return result.stdout.split(/\r?\n/).filter(Boolean);
+}
+
 function usage() {
-  console.error('usage: check-public-git-metadata.mjs --range <base> <head> | --root <head>');
+  console.error('usage: check-public-git-metadata.mjs --range <base> <head> | --root <head> | --dependabot-only <base> <head>');
   return 2;
 }
 
 function main() {
   const args = process.argv.slice(2);
   if (args.length === 3 && args[0] === '--range') {
-    const base = resolveCommit(args[1]);
-    const head = resolveCommit(args[2]);
-    const result = git(['rev-list', '--reverse', `${base}..${head}`]);
-    const commits = result.stdout.split(/\r?\n/).filter(Boolean);
-    return scan(commits);
+    return scan(rangeCommits(args[1], args[2]));
+  }
+  if (args.length === 3 && args[0] === '--dependabot-only') {
+    return dependabotOnly(rangeCommits(args[1], args[2]));
   }
   if (args.length === 2 && args[0] === '--root') {
     return scan([resolveCommit(args[1])]);
