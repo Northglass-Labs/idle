@@ -53,7 +53,9 @@ nothing. The hosted web app is released by hand with the relay procedure above.
    the protected `npm-release` environment, and authenticates with npm Trusted
    Publishing, so no npm token is stored. The package's `prepublishOnly` build
    and tests run before anything is published.
-3. Publish the wire package first, then the server and CLI; the agent package
+3. Publish the wire package first, then the server, then the CLI: `idle-coder`
+   depends on one exact `@northglass/idle-server` version, so every install of
+   the CLI fails until that server version is on npm. The agent package
    follows the wire release it needs.
 
 A published npm version cannot be replaced. To undo a bad release, publish a
