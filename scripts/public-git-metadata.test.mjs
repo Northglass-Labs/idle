@@ -412,13 +412,14 @@ function runRawChain(mode, commits) {
 
 // Dependabot's message for a single update, as it writes it: the title, the
 // "Bumps" line, the updated-dependencies block and its sign-off.
-function updateMessage({ name = 'x', from = '1.0.0', to = '1.0.1', yamlName = name, yamlVersion = to, extraBumps = [] } = {}) {
+function updateMessage({ name = 'x', from = '1.0.0', to = '1.0.1', yamlName = name, yamlVersion = to, extraBumps = [], links = [] } = {}) {
   return [
     `chore(deps): bump ${name} from ${from} to ${to}`,
     '',
     `Bumps [${name}](https://github.com/example/${name}) from ${from} to ${to}.`,
     ...extraBumps,
     '- [Release notes](https://github.com/example/x/releases)',
+    ...links,
     '',
     '---',
     'updated-dependencies:',
@@ -469,5 +470,34 @@ test('only one Dependabot commit describing a patch or minor update counts as a 
     const result = runRawChain('--dependabot-only', commits);
     assert.notEqual(result.status, 0, label);
     assert.doesNotMatch(result.output, /PRIVATE_MARKER|personal\.invalid/i, label);
+  }
+});
+
+test('a compare link between two package tags is not read as an address, and an address beside one still is', () => {
+  // Dependabot links the commits between two tags. A monorepo's tags carry
+  // the package name, so the link reads name@old...name@new.
+  for (const [update, link] of [
+    [{ name: 'engine.io', from: '6.6.11', to: '6.6.13' }, '- [Commits](https://github.com/example/socket.io/compare/engine.io@6.6.11...engine.io@6.6.13)'],
+    [{ name: '@scope/pkg', from: '2.3.4', to: '2.4.0' }, '- [Commits](https://github.com/example/pkg/compare/@scope/pkg@2.3.4...@scope/pkg@2.4.0)'],
+    [{ name: 'x', from: '1.0.0', to: '1.0.1' }, '- [Commits](https://github.com/example/x/compare/x@v1.0.0...x@v1.0.1)'],
+  ]) {
+    for (const mode of ['--range', '--dependabot-only']) {
+      const result = runRawChain(mode, [{ message: updateMessage({ ...update, links: [link] }) }]);
+      assert.equal(result.status, 0, `${mode} ${link}\n${result.output}`);
+    }
+  }
+
+  const privateEmail = ['owner', '@', 'personal.invalid'].join('');
+  for (const link of [
+    `- [Commits](https://github.com/example/x/compare/x@1.0.0...${privateEmail})`,
+    `- [Commits](https://github.com/example/x/compare/x@1.0.0...x@1.0.1) ${privateEmail}`,
+    `- [Commits](https://github.com/example/x/compare/x@1.0.0...x@1.0.1)${privateEmail}`,
+  ]) {
+    for (const mode of ['--range', '--dependabot-only']) {
+      const result = runRawChain(mode, [{ message: updateMessage({ links: [link] }) }]);
+      assert.notEqual(result.status, 0, `${mode}: an address beside a compare link`);
+      assert.match(result.output, /commit-metadata:unapproved-email|not one Dependabot commit/);
+      assert.doesNotMatch(result.output, /personal\.invalid/i);
+    }
   }
 });

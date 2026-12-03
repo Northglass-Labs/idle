@@ -264,7 +264,9 @@ but `yarn.lock` and workspace `package.json` files, with every package resolved
 from the npm registry. Such an update is public registry data, so it cannot
 carry a private identity or host into the tree. Static policy and public hygiene
 still run on it. A person's push, a reopen or an edit, a major update, or any
-other path keeps the scan and its approval. GitHub blocks `pull_request_target`
+other path keeps the scan and its approval. The trusted workflow holds no
+token: auto-merge for such an update is armed by a separate workflow, as
+[DELIVERY.md](DELIVERY.md) explains. GitHub blocks `pull_request_target`
 in public repositories unless an Actions event policy allows it, so the
 repository needs one that allows it for this workflow.
 

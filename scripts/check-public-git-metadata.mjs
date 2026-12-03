@@ -26,7 +26,11 @@ const UPSTREAM_BRAND_PATTERN = new RegExp([
   ['slo', 'pus'].join(''),
   ['han', 'dy-server'].join(''),
 ].join('|'), 'i');
-const EMAIL_PATTERN = /[a-z0-9._%+-]+@([a-z0-9.-]+\.[a-z]{2,})/gi;
+// An address is a local part, then a host name whose labels are never empty
+// and whose last label is a word. A compare link between two package tags,
+// such as compare/engine.io@6.6.11...engine.io@6.6.13, has an empty label and
+// a numeric last label, so it is not an address; an address beside one is.
+const EMAIL_PATTERN = /[a-z0-9._%+-]+@((?:[a-z0-9-]+\.)+[a-z]{2,})/gi;
 const CONTROL_PATTERN = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
 const MAX_METADATA_BYTES = 16 * 1024 * 1024;
 

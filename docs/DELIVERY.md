@@ -21,21 +21,27 @@ and before any release.
 ## Dependency updates
 
 Dependabot opens security updates only; routine version updates are off. The
-[trusted policy workflow](../.github/workflows/upstream-policy.yml) decides, at
-every event on a Dependabot pull request, whether GitHub's auto-merge is on.
-It is on only when the trusted check (`scripts/check-dependabot-update.mjs`)
-finds one commit of Dependabot's own whose signed message (never the editable
-title) describes a single patch or minor npm update, changing only `yarn.lock`
-and workspace `package.json` files that resolve and name nothing outside the
-npm registry; when an open Dependabot alert for the package is fixed by the new
-version; and when the same npm user published both versions. GitHub then
-squash-merges the tested head, as a signed commit, once every required check
-has passed on a branch that is up to date with `main`. Such an update skips the
-private publication scan, as [UPSTREAM-SYNC.md](UPSTREAM-SYNC.md) explains;
-every other check runs. Auto-merge goes off at the start of every event on the
-pull request and comes back on only once the new head is decided eligible; for
-anything else, including a person's push to the branch, it stays off and the
-pull request waits for a maintainer.
+[Dependabot auto-merge workflow](../.github/workflows/dependabot-auto-merge.yml)
+decides, at every event on a Dependabot pull request, whether GitHub's
+auto-merge is on. It first turns auto-merge off, then turns it back on only when
+the base commit's `scripts/check-dependabot-update.mjs` finds one commit of
+Dependabot's own whose signed message (never the editable title) describes a
+single patch or minor npm update, changing only `yarn.lock` and workspace
+`package.json` files that resolve and name nothing outside the npm registry;
+when an open Dependabot alert for the package covers the old version and is
+fixed by the new one on the same major line; and when the same npm user
+published both versions. GitHub then squash-merges the tested head, as a signed
+commit, once every required check has passed on a branch that is up to date
+with `main`. For anything else, including a person's push to the branch, it
+stays off and the pull request waits for a maintainer.
+
+The trusted policy workflow holds no token. It recognizes the same update with
+the same script and, for that update only, skips the private publication scan,
+as [UPSTREAM-SYNC.md](UPSTREAM-SYNC.md) explains; every other check runs. The
+auto-merge workflow can only arm a merge. Static policy and the private
+publication scan stay required, so a pull request that changes that workflow,
+or anything beyond the lockfile and workspace manifests, still needs a
+maintainer.
 
 Dependabot rebases its pull request on a conflict but not when it is only
 behind `main`; comment `@dependabot rebase` on it then. A merge releases

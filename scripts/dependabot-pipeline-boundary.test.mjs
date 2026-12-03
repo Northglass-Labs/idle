@@ -49,7 +49,9 @@ const outputs = file => Object.fromEntries(
 );
 
 const POLICY = '.github/workflows/upstream-policy.yml';
+const MERGE = '.github/workflows/dependabot-auto-merge.yml';
 const RECOGNIZE = 'Recognize a Dependabot registry update';
+const HOLD = 'Turn auto-merge off until this head is decided';
 const DECIDE = 'Decide whether the update may merge by itself';
 const ENABLE = 'Turn on auto-merge for the tested head';
 const DISABLE = 'Turn off auto-merge for anything else';
@@ -76,12 +78,9 @@ function updateMessage({ name = 'x', from = '1.0.0', to = '1.0.1' } = {}) {
 test('the trusted policy recognizes a Dependabot registry update with base code, and only then skips the private scan', () => {
   const workflow = read(POLICY);
   const staticJob = jobText(workflow, 'static-policy');
-  for (const output of ['registry-update', 'update-name', 'update-from', 'update-to']) {
-    assert.ok(
-      staticJob.includes(`\n      ${output}: \${{ steps.dependabot.outputs.${output} }}\n`),
-      `the static job must publish ${output}`,
-    );
-  }
+  assert.match(staticJob, /\n {4}outputs:\n {6}registry-update: \$\{\{ steps\.dependabot\.outputs\.registry-update \}\}\n {4}steps:/);
+  // The trusted workflow holds no token and can neither merge nor arm a merge.
+  assert.doesNotMatch(workflow, /GITHUB_TOKEN|github\.token|:\s*write|vulnerability-alerts|gh pr merge|dependabot-auto-merge/);
   const step = jobSteps(workflow, 'static-policy').find(candidate => stepName(candidate) === RECOGNIZE);
   assert.ok(step, 'the recognition step must exist');
   assert.match(step, /^ {8}id: dependabot$/m);
@@ -178,6 +177,7 @@ test('only one Dependabot commit with a patch or minor registry update of the lo
 
   const refused = [
     ['another file', lab.commit({ ...baseFiles, 'yarn.lock': lock('1.0.1'), 'scripts/tool.mjs': 'export const x = 1;\n' }, base, dependabot, bump)],
+    ['a workflow edit', lab.commit({ ...baseFiles, 'yarn.lock': lock('1.0.1'), '.github/workflows/dependabot-auto-merge.yml': 'name: edited\n' }, base, dependabot, bump)],
     ['the root manifest', lab.commit({ ...baseFiles, 'package.json': '{"resolutions":{}}\n' }, base, dependabot, bump)],
     ['a nested manifest', lab.commit({ ...baseFiles, 'packages/idle-cli/fixtures/package.json': '{}\n' }, base, dependabot, bump)],
     ['a person\'s commit', lab.commit({ ...baseFiles, 'yarn.lock': lock('1.0.1') }, base, person, bump)],
@@ -200,8 +200,10 @@ test('only one Dependabot commit with a patch or minor registry update of the lo
   }
 
   // The recognition step turns the verdict into outputs, and anything else
-  // into registry-update=false.
+  // into registry-update=false. The auto-merge workflow repeats it exactly.
   const step = jobSteps(read(POLICY), 'static-policy').find(candidate => stepName(candidate) === RECOGNIZE);
+  const repeated = jobSteps(read(MERGE), 'recognize').find(candidate => stepName(candidate) === RECOGNIZE);
+  assert.equal(repeated, step, 'the auto-merge workflow recognizes an update exactly as the trusted policy does');
   for (const [head, expected] of [
     [lockOnly, { 'registry-update': 'true', 'update-name': 'x', 'update-from': '1.0.0', 'update-to': '1.0.1' }],
     [refused[0][1], { 'registry-update': 'false' }],
@@ -217,25 +219,66 @@ test('only one Dependabot commit with a patch or minor registry update of the lo
   }
 });
 
-test('auto-merge is decided in the trusted policy at every event on a Dependabot pull request', () => {
-  const workflow = read(POLICY);
-  const job = jobText(workflow, 'dependabot-auto-merge');
-  assert.match(job, /\n {4}needs: \[static-policy, dependabot-auto-merge-hold\]\n {4}if: always\(\) && github\.event\.pull_request\.user\.login == 'dependabot\[bot\]'\n/);
-  // At the start of every event, before any decision: auto-merge off.
-  const hold = jobText(workflow, 'dependabot-auto-merge-hold');
+// An action, a secret, a checkout, or the repository's own code.
+const RUNS_CODE = /\buses:|secrets\.|actions\/checkout|\bnode\s|\b(?:yarn|npx|pnpm)\b|\bnpm\s+(?:install|ci|run|exec|test)\b|scripts\//;
+
+test('auto-merge is decided at every event on a Dependabot pull request, and only two jobs can write', () => {
+  const workflow = read(MERGE);
+  assert.match(workflow, /\non:\n {2}pull_request:\n {4}branches: \[main\]\n {4}types: \[opened, reopened, synchronize, edited, ready_for_review\]\n/);
+  assert.match(workflow.slice(0, workflow.indexOf('\njobs:')), /\npermissions:\n {2}contents: read\n$/);
+  const jobs = [...workflow.slice(workflow.indexOf('\njobs:')).matchAll(/^ {2}([a-z-]+):$/gm)].map(match => match[1]);
+  assert.deepEqual(jobs, ['hold', 'recognize', 'decide']);
+  const author = "github.event.pull_request.user.login == 'dependabot[bot]'";
+
+  // First, at every event: auto-merge off. The hold waits for nothing.
+  const hold = jobText(workflow, 'hold');
   assert.doesNotMatch(hold, /\n {4}needs:/, 'the hold waits for nothing');
-  assert.match(hold, /\n {4}if: github\.event\.pull_request\.user\.login == 'dependabot\[bot\]'\n/);
+  assert.ok(hold.includes(`\n    if: ${author}\n`));
   assert.match(hold, /\n {4}permissions:\n {6}contents: write # turn auto-merge off\n {6}pull-requests: write # turn auto-merge off\n {4}steps:/);
-  assert.doesNotMatch(hold, /uses:|secrets\.|checkout/);
+  assert.doesNotMatch(hold, RUNS_CODE, 'no action and no repository code');
+
+  // The recognizer has the workflow's read-only token: base code, objects only.
+  const recognize = jobText(workflow, 'recognize');
+  assert.ok(recognize.includes(`\n    if: ${author}\n`));
+  assert.doesNotMatch(recognize, /\n {4}permissions:|:\s*write|GITHUB_TOKEN|github\.token|secrets\./, 'the recognizer gets no write and no secret');
+  assert.match(recognize, /- uses: actions\/checkout@[0-9a-f]{40} # v\d+\.\d+\.\d+\n {8}with:\n {10}fetch-depth: 1\n {10}persist-credentials: false\n {10}ref: \$\{\{ github\.event\.pull_request\.base\.sha \}\}\n/);
+  assert.doesNotMatch(recognize, /\b(?:yarn|npm|npx|pnpm)\b|git (?:checkout|switch|restore|worktree)|pull_request\.head\.sha \}\}\n {10}ref|ref: \$\{\{ github\.event\.pull_request\.(?:head|merge)/);
+  const fetchStep = jobSteps(workflow, 'recognize').find(step => stepName(step) === 'Fetch bounded pull request objects');
+  const trustedFetch = jobSteps(read(POLICY), 'private-publication').find(step => stepName(step) === 'Fetch bounded pull request objects');
+  assert.equal(
+    fetchStep,
+    trustedFetch.replaceAll('refs/remotes/private-policy/pr-head', 'refs/remotes/policy/pr-head'),
+    'the recognizer fetches the same bounded objects as the trusted policy',
+  );
+  for (const output of ['registry-update', 'update-name', 'update-from', 'update-to']) {
+    assert.ok(recognize.includes(`\n      ${output}: \${{ steps.dependabot.outputs.${output} }}\n`), `the recognizer must publish ${output}`);
+  }
+
+  // The decision follows both, and is the only other job that can write.
+  const job = jobText(workflow, 'decide');
+  assert.ok(job.includes(`\n    needs: [hold, recognize]\n    if: always() && ${author}\n`));
   assert.match(
     job,
     /\n {4}permissions:\n {6}contents: write # turn auto-merge on or off\n {6}pull-requests: write # turn auto-merge on or off\n {6}vulnerability-alerts: read # find the Dependabot alert the update fixes\n {4}steps:/,
   );
-  assert.doesNotMatch(job, /uses:|secrets\.|checkout/, 'no action runs, and nothing is checked out');
-  const steps = jobSteps(workflow, 'dependabot-auto-merge');
+  assert.doesNotMatch(job, RUNS_CODE, 'no action and no repository code');
+  const writers = jobs.filter(name => /:\s*write/.test(jobText(workflow, name)));
+  assert.deepEqual(writers, ['hold', 'decide']);
+
+  const steps = jobSteps(workflow, 'decide');
   const decide = steps.find(step => stepName(step) === DECIDE);
   assert.ok(decide, 'the decision step must exist');
   assert.doesNotMatch(decide, /pull_request\.title|pull_request\.body/, 'the editable title and description decide nothing');
+  for (const [name, value] of [
+    ['HOLD', 'needs.hold.result'],
+    ['RECOGNIZE', 'needs.recognize.result'],
+    ['REGISTRY_UPDATE', 'needs.recognize.outputs.registry-update'],
+    ['NAME', 'needs.recognize.outputs.update-name'],
+    ['FROM', 'needs.recognize.outputs.update-from'],
+    ['TO', 'needs.recognize.outputs.update-to'],
+  ]) {
+    assert.ok(decide.includes(`\n          ${name}: \${{ ${value} }}\n`), `${name} comes from ${value}`);
+  }
   const enable = steps.find(step => stepName(step) === ENABLE);
   assert.equal(stepBlock(enable, 'if'), "steps.decide.outputs.eligible == 'true'");
   assert.equal(stepBlock(enable, 'run'), 'gh pr merge "$PR_NUMBER" --repo "$GH_REPO" --auto --squash --match-head-commit "$HEAD_SHA"');
@@ -243,30 +286,36 @@ test('auto-merge is decided in the trusted policy at every event on a Dependabot
   assert.equal(stepBlock(disable, 'if'), "always() && steps.decide.outputs.eligible != 'true'");
   assert.match(stepBlock(disable, 'run'), /gh pr merge "\$PR_NUMBER" --repo "\$GH_REPO" --disable-auto/);
 
-  // No other workflow can turn auto-merge on.
+  // No other workflow can merge or arm a merge.
   for (const file of fs.readdirSync(path.join(repoRoot, '.github', 'workflows'))) {
-    if (`.github/workflows/${file}` === POLICY) continue;
-    assert.doesNotMatch(read(`.github/workflows/${file}`), /gh pr merge/, file);
+    if (`.github/workflows/${file}` === MERGE) continue;
+    assert.doesNotMatch(read(`.github/workflows/${file}`), /gh pr merge|enablePullRequestAutoMerge|mergePullRequest/, file);
   }
 });
 
 const HEAD = 'a'.repeat(40);
 
+// A Dependabot alert as GitHub's API returns it: the vulnerable range and the
+// first version that fixes it.
+const alert = (range, fix) => ({
+  security_vulnerability: { vulnerable_version_range: range, first_patched_version: fix ? { identifier: fix } : null },
+});
+
 // The decision step with a stand-in gh (the repository, the alerts) and curl
 // (npm's registry) that answer from fixtures.
 function decide({
-  staticPolicy = 'success',
+  recognize = 'success',
   hold = 'success',
   registryUpdate = 'true',
   name = 'ws',
   from = '8.22.0',
   to = '8.23.1',
   autoMerge = true,
-  alerts = [{ security_vulnerability: { first_patched_version: { identifier: '8.23.0' } } }],
+  alerts = [alert('>= 8.0.0, < 8.23.0', '8.23.0')],
   alertsFail = false,
   publishers = { '8.22.0': 'maintainer', '8.23.1': 'maintainer' },
 } = {}) {
-  const step = jobSteps(read(POLICY), 'dependabot-auto-merge').find(candidate => stepName(candidate) === DECIDE);
+  const step = jobSteps(read(MERGE), 'decide').find(candidate => stepName(candidate) === DECIDE);
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'idle-dependabot-merge-'));
   fs.writeFileSync(path.join(temp, 'repo.json'), JSON.stringify({ allow_auto_merge: autoMerge }));
   fs.writeFileSync(path.join(temp, 'alerts.json'), JSON.stringify(alerts));
@@ -316,7 +365,7 @@ function decide({
       GH_REPO: 'Northglass-Labs/idle',
       PR_NUMBER: '90',
       HEAD_SHA: HEAD,
-      STATIC_POLICY: staticPolicy,
+      RECOGNIZE: recognize,
       HOLD: hold,
       REGISTRY_UPDATE: registryUpdate,
       NAME: name,
@@ -335,19 +384,27 @@ test('only a recognized security update from the same npm publisher merges by it
     name: '@scope/pkg',
     from: '2.3.4',
     to: '2.4.0',
-    alerts: [{ security_vulnerability: { first_patched_version: { identifier: '2.3.9' } } }],
+    alerts: [alert('< 2.3.9', '2.3.9')],
     publishers: { '2.3.4': 'maintainer', '2.4.0': 'maintainer' },
   }).eligible, 'true');
+  assert.equal(decide({ alerts: [alert('>= 7.0.0, < 7.5.10', '7.5.10'), alert('>= 8.0.0, < 8.23.0', '8.23.0')] }).eligible, 'true');
 
   const held = [
-    ['static policy failed', { staticPolicy: 'failure' }, /static policy/],
+    ['the recognizer failed', { recognize: 'failure' }, /did not recognize/],
+    ['the recognizer was skipped', { recognize: 'skipped', registryUpdate: '' }, /did not recognize/],
     ['the hold did not finish', { hold: 'failure' }, /hold/],
-    ['not a registry update', { registryUpdate: 'false' }, /static policy/],
+    ['not a registry update', { registryUpdate: 'false' }, /did not recognize/],
     ['no update read', { to: '' }, /could not be read/],
     ['auto-merge switched off', { autoMerge: false }, /settings/],
     ['no open alert', { alerts: [] }, /alert/],
-    ['an alert fixed only in a later version', { alerts: [{ security_vulnerability: { first_patched_version: { identifier: '8.24.0' } } }] }, /alert/],
-    ['an alert without a fix', { alerts: [{ security_vulnerability: { first_patched_version: null } }] }, /alert/],
+    ['an alert fixed only in a later version', { alerts: [alert('>= 8.0.0, < 8.24.0', '8.24.0')] }, /alert/],
+    ['an alert without a fix', { alerts: [alert('>= 8.0.0', null)] }, /alert/],
+    ['an alert on an older major line', { alerts: [alert('>= 7.0.0, < 7.5.10', '7.5.10')] }, /alert/],
+    ['an older-line fix and a major target', { alerts: [alert('>= 7.0.0, < 7.5.14', '7.5.14')], to: '9.0.0', publishers: { '8.22.0': 'maintainer', '9.0.0': 'maintainer' } }, /alert/],
+    ['an alert whose range leaves out the old version', { alerts: [alert('>= 8.23.0, < 8.23.1', '8.23.1')] }, /alert/],
+    ['an alert fixed at or below the old version', { alerts: [alert('< 8.23.0', '8.22.0')] }, /alert/],
+    ['an alert with a range it cannot read', { alerts: [alert('>= 8.0.0-rc.1, < 8.23.0', '8.23.0')] }, /alert/],
+    ['an alert with no range', { alerts: [alert('', '8.23.0')] }, /alert/],
     ['alerts that cannot be read', { alertsFail: true }, /could not be read/],
     ['a new npm publisher', { publishers: { '8.22.0': 'maintainer', '8.23.1': 'someone-else' } }, /different npm user/],
     ['no npm publisher', { publishers: { '8.22.0': null, '8.23.1': null } }, /different npm user/],
@@ -361,9 +418,9 @@ test('only a recognized security update from the same npm publisher merges by it
 });
 
 test('auto-merge is turned off at the start of every event, and whenever the head is not eligible', () => {
-  const holdStep = jobSteps(read(POLICY), 'dependabot-auto-merge-hold').find(candidate => stepName(candidate) === 'Turn auto-merge off until this head is decided');
+  const holdStep = jobSteps(read(MERGE), 'hold').find(candidate => stepName(candidate) === HOLD);
   assert.ok(holdStep, 'the hold step must exist');
-  for (const step of [holdStep, jobSteps(read(POLICY), 'dependabot-auto-merge').find(candidate => stepName(candidate) === DISABLE)])
+  for (const step of [holdStep, jobSteps(read(MERGE), 'decide').find(candidate => stepName(candidate) === DISABLE)])
   for (const [enabled, expectedCalls] of [[true, ['pr merge 90 --repo Northglass-Labs/idle --disable-auto']], [false, []]]) {
     const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'idle-dependabot-off-'));
     fs.writeFileSync(path.join(temp, 'gh'), [

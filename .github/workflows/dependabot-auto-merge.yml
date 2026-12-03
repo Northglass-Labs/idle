@@ -1,0 +1,252 @@
+name: Dependabot auto-merge
+
+# Turns GitHub's auto-merge on for a Dependabot npm security update, and off
+# for anything else, at every event on a Dependabot pull request, whoever
+# caused it. It can only arm auto-merge: GitHub merges, as a signed squash
+# commit, once every required check, the trusted static policy among them, has
+# passed on a branch that is up to date with main. A merge releases nothing
+# (docs/DELIVERY.md).
+#
+# The trusted policy workflow holds no token, so this runs separately, on
+# pull_request. Only the hold and decide jobs hold a write token, and they run
+# no action and no repository code. The update is recognized in a job with a
+# read-only token, by the base commit's scripts, which read the pull request
+# only as Git objects.
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, synchronize, edited, ready_for_review]
+
+permissions:
+  contents: read
+
+jobs:
+  # First, at every event and before this head is decided: auto-merge off, so
+  # an earlier decision never carries over to a head that has not been decided.
+  hold:
+    if: github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write # turn auto-merge off
+      pull-requests: write # turn auto-merge off
+    steps:
+      - name: Turn auto-merge off until this head is decided
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$PR_NUMBER" =~ ^[0-9]+$ ]]
+          if [[ "$(gh pr view "$PR_NUMBER" --repo "$GH_REPO" --json autoMergeRequest --jq '.autoMergeRequest != null')" == true ]]; then
+            gh pr merge "$PR_NUMBER" --repo "$GH_REPO" --disable-auto
+          fi
+
+  # The trusted policy's recognition, repeated with a read-only token: the base
+  # commit's scripts read the pull request as bounded Git objects and never
+  # check out, install, build or run its files.
+  recognize:
+    if: github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      registry-update: ${{ steps.dependabot.outputs.registry-update }}
+      update-name: ${{ steps.dependabot.outputs.update-name }}
+      update-from: ${{ steps.dependabot.outputs.update-from }}
+      update-to: ${{ steps.dependabot.outputs.update-to }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.base.sha }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      - name: Fetch bounded pull request objects
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          GIT_NO_LAZY_FETCH: '1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$BASE_SHA" =~ ^[a-f0-9]{40,64}$ ]]
+          [[ "$HEAD_SHA" =~ ^[a-f0-9]{40,64}$ ]]
+          [[ "$PR_NUMBER" =~ ^[0-9]+$ ]]
+
+          git config fetch.fsckObjects true
+          git config transfer.fsckObjects true
+          timeout 60s git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          timeout 60s git fetch \
+            --no-tags \
+            --depth=4098 \
+            --filter=blob:limit=16777217 \
+            origin \
+            "refs/pull/${PR_NUMBER}/head:refs/remotes/policy/pr-head"
+
+          fetched_head="$(git rev-parse --verify refs/remotes/policy/pr-head^{commit})"
+          [[ "$fetched_head" == "$HEAD_SHA" ]]
+          git cat-file -e "${BASE_SHA}^{commit}"
+          git merge-base --is-ancestor "$BASE_SHA" "$HEAD_SHA"
+          commit_count="$(git rev-list --count --max-count=4097 "${BASE_SHA}..${HEAD_SHA}")"
+          [[ "$commit_count" =~ ^[0-9]+$ ]]
+          (( commit_count >= 1 && commit_count <= 4096 ))
+      - name: Recognize a Dependabot registry update
+        id: dependabot
+        if: >-
+          github.event.pull_request.user.login == 'dependabot[bot]' &&
+          github.actor == 'dependabot[bot]' &&
+          (github.event.action == 'opened' || github.event.action == 'synchronize') &&
+          startsWith(github.event.pull_request.head.ref, 'dependabot/npm_and_yarn/')
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          GIT_NO_LAZY_FETCH: '1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$BASE_SHA" =~ ^[a-f0-9]{40,64}$ ]]
+          [[ "$HEAD_SHA" =~ ^[a-f0-9]{40,64}$ ]]
+          if verdict="$(node scripts/check-dependabot-update.mjs "$BASE_SHA" "$HEAD_SHA")"; then
+            jq -r '"registry-update=true", "update-name=\(.name)", "update-from=\(.from)", "update-to=\(.to)"' <<< "$verdict" >> "$GITHUB_OUTPUT"
+          else
+            echo "registry-update=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  # Turns auto-merge back on only for a recognized update that fixes an open
+  # Dependabot alert and comes from the same npm publisher, and makes sure it
+  # is off for anything else: a person's push, a reopen or an edit, a failed
+  # job above, or anything it cannot read.
+  decide:
+    needs: [hold, recognize]
+    if: always() && github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # turn auto-merge on or off
+      pull-requests: write # turn auto-merge on or off
+      vulnerability-alerts: read # find the Dependabot alert the update fixes
+    steps:
+      - name: Decide whether the update may merge by itself
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HOLD: ${{ needs.hold.result }}
+          RECOGNIZE: ${{ needs.recognize.result }}
+          REGISTRY_UPDATE: ${{ needs.recognize.outputs.registry-update }}
+          NAME: ${{ needs.recognize.outputs.update-name }}
+          FROM: ${{ needs.recognize.outputs.update-from }}
+          TO: ${{ needs.recognize.outputs.update-to }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          hold() {
+            printf 'eligible=false\nreason=%s\n' "$1" >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+          [[ "$PR_NUMBER" =~ ^[0-9]+$ ]] || hold "the pull request number could not be read"
+          [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || hold "the head commit could not be read"
+          [[ "$HOLD" == success ]] || hold "the auto-merge hold for this event did not finish"
+          [[ "$RECOGNIZE" == success && "$REGISTRY_UPDATE" == true ]] \
+            || hold "the base scripts did not recognize a Dependabot registry update"
+          version='^[0-9]+\.[0-9]+\.[0-9]+$'
+          [[ "$NAME" =~ ^[@a-z0-9._/-]+$ && "$FROM" =~ $version && "$TO" =~ $version ]] \
+            || hold "the update could not be read"
+
+          [[ "$(gh api "repos/$GH_REPO" --jq '.allow_auto_merge')" == true ]] \
+            || hold "auto-merge is off in the repository settings"
+
+          # A security update: an open Dependabot alert for the package whose
+          # vulnerable range contains the old version, and whose first fixed
+          # version is on the old version's major line, above it, and no later
+          # than the new one. A range it cannot read matches nothing.
+          package="$(jq -rn --arg name "$NAME" '$name | @uri')"
+          alerts="$(mktemp)"
+          gh api --paginate "repos/$GH_REPO/dependabot/alerts?state=open&ecosystem=npm&package=$package&per_page=100" > "$alerts" \
+            || hold "the Dependabot alerts could not be read"
+          fixed="$(jq -s --arg from "$FROM" --arg to "$TO" '
+            def triple: split(".") | map(tonumber) | (. + [0, 0, 0])[0:3];
+            def holds($version):
+              ($version | triple) as $v
+              | [splits(",") | gsub("^\\s+|\\s+$"; "")] as $clauses
+              | ($clauses | length) > 0
+                and all($clauses[];
+                  (capture("^(?<op><=|>=|<|>|=)\\s*(?<at>[0-9]+(\\.[0-9]+){0,2})$") // null) as $clause
+                  | $clause != null
+                    and (($clause.at | triple) as $at
+                      | if $clause.op == "<" then $v < $at
+                        elif $clause.op == "<=" then $v <= $at
+                        elif $clause.op == ">" then $v > $at
+                        elif $clause.op == ">=" then $v >= $at
+                        else $v == $at end));
+            ($from | triple) as $old
+            | ($to | triple) as $new
+            | (add // []) | any(.[];
+                (.security_vulnerability.first_patched_version.identifier // "") as $fix
+                | (.security_vulnerability.vulnerable_version_range // "") as $range
+                | ($fix | test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))
+                  and (($fix | triple) as $patched | $patched[0] == $old[0] and $patched > $old and $patched <= $new)
+                  and ($range | holds($from)))
+          ' "$alerts")" || hold "the Dependabot alerts could not be read"
+          [[ "$fixed" == true ]] || hold "no open Dependabot alert for the old version is fixed by the new version"
+
+          # The same npm user published both versions; a new releaser waits.
+          publisher() {
+            curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location --max-time 30 \
+              "https://registry.npmjs.org/$package/$1" | jq -r '._npmUser.name // empty'
+          }
+          before="$(publisher "$FROM")" || hold "the npm registry could not be read"
+          after="$(publisher "$TO")" || hold "the npm registry could not be read"
+          [[ -n "$before" && "$before" == "$after" ]] \
+            || hold "a different npm user published the new version"
+
+          printf 'eligible=true\nreason=%s\n' "a patch or minor security update from $FROM to $TO" >> "$GITHUB_OUTPUT"
+
+      - name: Turn on auto-merge for the tested head
+        if: steps.decide.outputs.eligible == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: gh pr merge "$PR_NUMBER" --repo "$GH_REPO" --auto --squash --match-head-commit "$HEAD_SHA"
+
+      - name: Turn off auto-merge for anything else
+        if: always() && steps.decide.outputs.eligible != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$PR_NUMBER" =~ ^[0-9]+$ ]]
+          if [[ "$(gh pr view "$PR_NUMBER" --repo "$GH_REPO" --json autoMergeRequest --jq '.autoMergeRequest != null')" == true ]]; then
+            gh pr merge "$PR_NUMBER" --repo "$GH_REPO" --disable-auto
+          fi
+
+      - name: Say what happened
+        if: always()
+        env:
+          ELIGIBLE: ${{ steps.decide.outputs.eligible }}
+          REASON: ${{ steps.decide.outputs.reason }}
+          DECIDE: ${{ steps.decide.outcome }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        shell: bash
+        run: |
+          if [[ "$ELIGIBLE" == true ]]; then
+            line="Auto-merge is on for $PR_URL ($REASON). GitHub merges it when every required check passes on an up-to-date branch."
+          elif [[ "$DECIDE" == success ]]; then
+            line="Auto-merge is off for $PR_URL ($REASON)."
+          else
+            line="Auto-merge is off for $PR_URL: the decision step ended $DECIDE; its log says why."
+          fi
+          printf '%s\n' "$line" >> "$GITHUB_STEP_SUMMARY"
