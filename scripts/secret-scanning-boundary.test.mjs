@@ -104,7 +104,11 @@ test('public CI scans the exact committed tree and complete fetched history with
   mustMatch(scan, /--max-archive-depth=0/, 'opaque archives must not be expanded by CI');
   mustMatch(scan, /--max-target-megabytes=64/, 'per-file work must be bounded');
   mustMatch(scan, /--timeout=120/, 'scanner work must be bounded');
-  mustMatch(scan, /--log-opts="--all"/, 'all fetched history must be scanned');
+  mustMatch(
+    scan,
+    /--log-opts="--all --text"/,
+    'all fetched history must be scanned, as text: Git\'s binary detection (a NUL byte) is no attribute',
+  );
 
   mustNotMatch(workflow, /gitleaks\/gitleaks-action@/, 'CI must not depend on the separately licensed action wrapper');
   mustMatch(workflow, /scripts\/secret-scanning-boundary\.test\.mjs/, 'CI must test its own scanner boundary');
@@ -435,6 +439,20 @@ test('the history scan finds a finding on its own, whatever the attributes say',
     assert.notEqual(run.status, 0, `${JSON.stringify(headExtras)}: ${run.output}`);
     assert.equal(run.ran('git'), true, 'the history scan reported it');
   }
+});
+
+test('a NUL byte does not hide a finding from the history scan', () => {
+  // Git decides a change is binary from its bytes as well as from attributes:
+  // a NUL byte turns the diff into "Binary files differ" unless git log is
+  // told to read every change as text.
+  const { lab, base, head } = pullRequestLab({
+    'src/leak.ts': `\u0000binary-looking\nexport const token = '${SCAN_FINDING}';\n`,
+  });
+  const removed = lab.commit({ '.gitleaks.toml': PR_CONFIG, 'README.md': 'base\n' }, head, 'remove it');
+  lab.git(['update-ref', 'refs/pull/1/head', removed]);
+  const run = runScan(lab, { headSha: removed, rulesSha: base, extraEnv: { FAKE_LEAK: SCAN_FINDING } });
+  assert.notEqual(run.status, 0, run.output);
+  assert.equal(run.ran('git'), true, 'the history scan reported it');
 });
 
 test('the scan stops, without scanning, where Git ignores GIT_ATTR_SOURCE', () => {

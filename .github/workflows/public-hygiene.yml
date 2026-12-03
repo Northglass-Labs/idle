@@ -45,7 +45,8 @@ jobs:
       # file is removed; the step then proves that no attribute applies to any
       # committed path, and stops if one does. The tree for the directory scan
       # is written from Git's objects, not with git archive, which drops
-      # export-ignore paths.
+      # export-ignore paths. Git also calls a change binary when its bytes hold
+      # a NUL, attributes or not, so history is read with --text.
       #
       # The rules are the reviewed ones: a pull request's base commit's, or
       # the pushed commit's on main. Gitleaks also reads a .gitleaksignore
@@ -103,7 +104,7 @@ jobs:
             --timeout=120
           )
           "$gitleaks" dir "${scan_args[@]}" "$tree"
-          "$gitleaks" git "${scan_args[@]}" --log-opts="--all" "$GITHUB_WORKSPACE/.git"
+          "$gitleaks" git "${scan_args[@]}" --log-opts="--all --text" "$GITHUB_WORKSPACE/.git"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
