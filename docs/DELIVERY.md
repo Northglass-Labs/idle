@@ -32,8 +32,9 @@ when an open Dependabot alert for the package covers the old version and is
 fixed by the new one on the same major line; and when the same npm user
 published both versions. GitHub then squash-merges the tested head, as a signed
 commit, once every required check has passed on a branch that is up to date
-with `main`. For anything else, including a person's push to the branch, it
-stays off and the pull request waits for a maintainer.
+with `main`. For anything else, including a person's push to the branch or an
+edit of the pull request, it stays off and the pull request waits for a
+maintainer; `@dependabot rebase` hands it back to Dependabot.
 
 The trusted policy workflow holds no token. It recognizes the same update with
 the same script and, for that update only, skips the private publication scan,

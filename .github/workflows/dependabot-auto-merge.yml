@@ -21,6 +21,13 @@ on:
 permissions:
   contents: read
 
+# One run at a time per pull request; the newest waiting event replaces an
+# older waiting one. --match-head-commit already keeps an older decision from
+# arming a newer head.
+concurrency:
+  group: dependabot-auto-merge-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
 jobs:
   # First, at every event and before this head is decided: auto-merge off, so
   # an earlier decision never carries over to a head that has not been decided.
@@ -41,9 +48,9 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$PR_NUMBER" =~ ^[0-9]+$ ]]
-          if [[ "$(gh pr view "$PR_NUMBER" --repo "$GH_REPO" --json autoMergeRequest --jq '.autoMergeRequest != null')" == true ]]; then
-            gh pr merge "$PR_NUMBER" --repo "$GH_REPO" --disable-auto
-          fi
+          # A read that fails or says anything but "false" counts as armed.
+          armed="$(gh pr view "$PR_NUMBER" --repo "$GH_REPO" --json autoMergeRequest --jq '.autoMergeRequest != null')" || armed=unknown
+          [[ "$armed" == false ]] || gh pr merge "$PR_NUMBER" --repo "$GH_REPO" --disable-auto
 
   # The trusted policy's recognition, repeated with a read-only token: the base
   # commit's scripts read the pull request as bounded Git objects and never
@@ -160,11 +167,12 @@ jobs:
           version='^[0-9]+\.[0-9]+\.[0-9]+$'
           [[ "$NAME" =~ ^[@a-z0-9._/-]+$ && "$FROM" =~ $version && "$TO" =~ $version ]] \
             || hold "the update could not be read"
+          [[ "${FROM%%.*}" == "${TO%%.*}" ]] || hold "the update changes the major version"
 
           [[ "$(gh api "repos/$GH_REPO" --jq '.allow_auto_merge')" == true ]] \
             || hold "auto-merge is off in the repository settings"
 
-          # A security update: an open Dependabot alert for the package whose
+          # A security update: an open Dependabot alert for this package whose
           # vulnerable range contains the old version, and whose first fixed
           # version is on the old version's major line, above it, and no later
           # than the new one. A range it cannot read matches nothing.
@@ -172,7 +180,7 @@ jobs:
           alerts="$(mktemp)"
           gh api --paginate "repos/$GH_REPO/dependabot/alerts?state=open&ecosystem=npm&package=$package&per_page=100" > "$alerts" \
             || hold "the Dependabot alerts could not be read"
-          fixed="$(jq -s --arg from "$FROM" --arg to "$TO" '
+          fixed="$(jq -s --arg name "$NAME" --arg from "$FROM" --arg to "$TO" '
             def triple: split(".") | map(tonumber) | (. + [0, 0, 0])[0:3];
             def holds($version):
               ($version | triple) as $v
@@ -189,12 +197,14 @@ jobs:
                         else $v == $at end));
             ($from | triple) as $old
             | ($to | triple) as $new
-            | (add // []) | any(.[];
-                (.security_vulnerability.first_patched_version.identifier // "") as $fix
-                | (.security_vulnerability.vulnerable_version_range // "") as $range
-                | ($fix | test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))
-                  and (($fix | triple) as $patched | $patched[0] == $old[0] and $patched > $old and $patched <= $new)
-                  and ($range | holds($from)))
+            | $new[0] == $old[0]
+              and ((add // []) | any(.[];
+                (.security_vulnerability.package.name // "") == $name
+                and ((.security_vulnerability.first_patched_version.identifier // "") as $fix
+                  | (.security_vulnerability.vulnerable_version_range // "") as $range
+                  | ($fix | test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))
+                    and (($fix | triple) as $patched | $patched[0] == $old[0] and $patched > $old and $patched <= $new)
+                    and ($range | holds($from)))))
           ' "$alerts")" || hold "the Dependabot alerts could not be read"
           [[ "$fixed" == true ]] || hold "no open Dependabot alert for the old version is fixed by the new version"
 
@@ -211,6 +221,7 @@ jobs:
           printf 'eligible=true\nreason=%s\n' "a patch or minor security update from $FROM to $TO" >> "$GITHUB_OUTPUT"
 
       - name: Turn on auto-merge for the tested head
+        id: turnon
         if: steps.decide.outputs.eligible == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -220,6 +231,7 @@ jobs:
         run: gh pr merge "$PR_NUMBER" --repo "$GH_REPO" --auto --squash --match-head-commit "$HEAD_SHA"
 
       - name: Turn off auto-merge for anything else
+        id: turnoff
         if: always() && steps.decide.outputs.eligible != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -229,9 +241,9 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$PR_NUMBER" =~ ^[0-9]+$ ]]
-          if [[ "$(gh pr view "$PR_NUMBER" --repo "$GH_REPO" --json autoMergeRequest --jq '.autoMergeRequest != null')" == true ]]; then
-            gh pr merge "$PR_NUMBER" --repo "$GH_REPO" --disable-auto
-          fi
+          # A read that fails or says anything but "false" counts as armed.
+          armed="$(gh pr view "$PR_NUMBER" --repo "$GH_REPO" --json autoMergeRequest --jq '.autoMergeRequest != null')" || armed=unknown
+          [[ "$armed" == false ]] || gh pr merge "$PR_NUMBER" --repo "$GH_REPO" --disable-auto
 
       - name: Say what happened
         if: always()
@@ -239,11 +251,17 @@ jobs:
           ELIGIBLE: ${{ steps.decide.outputs.eligible }}
           REASON: ${{ steps.decide.outputs.reason }}
           DECIDE: ${{ steps.decide.outcome }}
+          TURN_ON: ${{ steps.turnon.outcome }}
+          TURN_OFF: ${{ steps.turnoff.outcome }}
           PR_URL: ${{ github.event.pull_request.html_url }}
         shell: bash
         run: |
-          if [[ "$ELIGIBLE" == true ]]; then
+          if [[ "$ELIGIBLE" == true && "$TURN_ON" == success ]]; then
             line="Auto-merge is on for $PR_URL ($REASON). GitHub merges it when every required check passes on an up-to-date branch."
+          elif [[ "$ELIGIBLE" == true ]]; then
+            line="Auto-merge was not turned on for $PR_URL: turning it on ended $TURN_ON, so the head may have moved; the hold turned off any earlier arming."
+          elif [[ "$TURN_OFF" != success ]]; then
+            line="Auto-merge may still be on for $PR_URL: turning it off ended $TURN_OFF. Turn it off by hand and read the log."
           elif [[ "$DECIDE" == success ]]; then
             line="Auto-merge is off for $PR_URL ($REASON)."
           else

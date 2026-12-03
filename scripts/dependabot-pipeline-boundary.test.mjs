@@ -225,7 +225,7 @@ const RUNS_CODE = /\buses:|secrets\.|actions\/checkout|\bnode\s|\b(?:yarn|npx|pn
 test('auto-merge is decided at every event on a Dependabot pull request, and only two jobs can write', () => {
   const workflow = read(MERGE);
   assert.match(workflow, /\non:\n {2}pull_request:\n {4}branches: \[main\]\n {4}types: \[opened, reopened, synchronize, edited, ready_for_review\]\n/);
-  assert.match(workflow.slice(0, workflow.indexOf('\njobs:')), /\npermissions:\n {2}contents: read\n$/);
+  assert.match(workflow.slice(0, workflow.indexOf('\njobs:')), /\npermissions:\n {2}contents: read\n\n(?:#.*\n)*concurrency:\n {2}group: dependabot-auto-merge-\$\{\{ github\.event\.pull_request\.number \}\}\n {2}cancel-in-progress: false\n$/);
   const jobs = [...workflow.slice(workflow.indexOf('\njobs:')).matchAll(/^ {2}([a-z-]+):$/gm)].map(match => match[1]);
   assert.deepEqual(jobs, ['hold', 'recognize', 'decide']);
   const author = "github.event.pull_request.user.login == 'dependabot[bot]'";
@@ -295,10 +295,14 @@ test('auto-merge is decided at every event on a Dependabot pull request, and onl
 
 const HEAD = 'a'.repeat(40);
 
-// A Dependabot alert as GitHub's API returns it: the vulnerable range and the
-// first version that fixes it.
-const alert = (range, fix) => ({
-  security_vulnerability: { vulnerable_version_range: range, first_patched_version: fix ? { identifier: fix } : null },
+// A Dependabot alert as GitHub's API returns it: the package, the vulnerable
+// range and the first version that fixes it.
+const alert = (range, fix, name = 'ws') => ({
+  security_vulnerability: {
+    package: { ecosystem: 'npm', name },
+    vulnerable_version_range: range,
+    first_patched_version: fix ? { identifier: fix } : null,
+  },
 });
 
 // The decision step with a stand-in gh (the repository, the alerts) and curl
@@ -384,7 +388,7 @@ test('only a recognized security update from the same npm publisher merges by it
     name: '@scope/pkg',
     from: '2.3.4',
     to: '2.4.0',
-    alerts: [alert('< 2.3.9', '2.3.9')],
+    alerts: [alert('< 2.3.9', '2.3.9', '@scope/pkg')],
     publishers: { '2.3.4': 'maintainer', '2.4.0': 'maintainer' },
   }).eligible, 'true');
   assert.equal(decide({ alerts: [alert('>= 7.0.0, < 7.5.10', '7.5.10'), alert('>= 8.0.0, < 8.23.0', '8.23.0')] }).eligible, 'true');
@@ -400,7 +404,9 @@ test('only a recognized security update from the same npm publisher merges by it
     ['an alert fixed only in a later version', { alerts: [alert('>= 8.0.0, < 8.24.0', '8.24.0')] }, /alert/],
     ['an alert without a fix', { alerts: [alert('>= 8.0.0', null)] }, /alert/],
     ['an alert on an older major line', { alerts: [alert('>= 7.0.0, < 7.5.10', '7.5.10')] }, /alert/],
-    ['an older-line fix and a major target', { alerts: [alert('>= 7.0.0, < 7.5.14', '7.5.14')], to: '9.0.0', publishers: { '8.22.0': 'maintainer', '9.0.0': 'maintainer' } }, /alert/],
+    ['an older-line fix and a major target', { alerts: [alert('>= 7.0.0, < 7.5.14', '7.5.14')], to: '9.0.0', publishers: { '8.22.0': 'maintainer', '9.0.0': 'maintainer' } }, /major/],
+    ['a major target, even with a matching alert', { to: '9.0.0', publishers: { '8.22.0': 'maintainer', '9.0.0': 'maintainer' } }, /major/],
+    ['an alert for another package', { alerts: [alert('>= 8.0.0, < 8.23.0', '8.23.0', 'ws-other')] }, /alert/],
     ['an alert whose range leaves out the old version', { alerts: [alert('>= 8.23.0, < 8.23.1', '8.23.1')] }, /alert/],
     ['an alert fixed at or below the old version', { alerts: [alert('< 8.23.0', '8.22.0')] }, /alert/],
     ['an alert with a range it cannot read', { alerts: [alert('>= 8.0.0-rc.1, < 8.23.0', '8.23.0')] }, /alert/],
@@ -417,27 +423,98 @@ test('only a recognized security update from the same npm publisher merges by it
   }
 });
 
-test('auto-merge is turned off at the start of every event, and whenever the head is not eligible', () => {
+test('an alert counts only if its range holds the old version, at every operator boundary', () => {
+  // From 8.22.0 to 8.23.0, one published by the same user.
+  const update = { from: '8.22.0', to: '8.23.0', publishers: { '8.22.0': 'maintainer', '8.23.0': 'maintainer' } };
+  for (const [range, fix, eligible] of [
+    ['< 8.22.0', '8.22.0', false],
+    ['< 8.22.1', '8.22.1', true],
+    ['<= 8.21.9', '8.22.0', false],
+    ['<= 8.22.0', '8.22.1', true],
+    ['> 8.22.0, < 8.23.0', '8.23.0', false],
+    ['> 8.21.9, < 8.23.0', '8.23.0', true],
+    ['>= 8.22.1, < 8.23.0', '8.23.0', false],
+    ['>= 8.22.0, < 8.23.0', '8.23.0', true],
+    ['= 8.21.0', '8.21.1', false],
+    ['= 8.22.0', '8.22.1', true],
+    ['< 8.23', '8.23.0', true],
+    ['>= 8.22, < 8.23', '8.23.0', true],
+    ['< 8', '8.0.0', false],
+    ['>= 8.0.0, < 8.23.0', '8.23.0', true],
+    ['>= 8.0.0, < 8.23.1', '8.23.1', false],
+    ['>= 8.0.0, < 8.22.0', '8.22.0', false],
+  ]) {
+    const result = decide({ ...update, alerts: [alert(range, fix)] });
+    assert.equal(result.eligible, String(eligible), `${range}, fixed in ${fix}: ${result.reason}`);
+  }
+});
+
+test('auto-merge is turned off at the start of every event and for any other head, also when the read fails', () => {
   const holdStep = jobSteps(read(MERGE), 'hold').find(candidate => stepName(candidate) === HOLD);
   assert.ok(holdStep, 'the hold step must exist');
-  for (const step of [holdStep, jobSteps(read(MERGE), 'decide').find(candidate => stepName(candidate) === DISABLE)])
-  for (const [enabled, expectedCalls] of [[true, ['pr merge 90 --repo Northglass-Labs/idle --disable-auto']], [false, []]]) {
+  const offStep = jobSteps(read(MERGE), 'decide').find(candidate => stepName(candidate) === DISABLE);
+  assert.match(offStep, /^ {8}id: turnoff$/m);
+  const disable = 'pr merge 90 --repo Northglass-Labs/idle --disable-auto';
+  for (const step of [holdStep, offStep])
+  for (const [label, view, disableFails, expectedCalls, succeeds] of [
+    ['armed', 'echo true', false, [disable], true],
+    ['not armed', 'echo false', false, [], true],
+    ['a failed read', 'echo "HTTP 502" >&2; exit 1', false, [disable], true],
+    ['an empty read', 'true', false, [disable], true],
+    ['a failed read and a failed turn-off', 'exit 1', true, [disable], false],
+  ]) {
     const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'idle-dependabot-off-'));
     fs.writeFileSync(path.join(temp, 'gh'), [
       '#!/bin/bash',
-      `if [ "$1 $2" = "pr view" ]; then echo ${enabled}; exit 0; fi`,
+      `if [ "$1 $2" = "pr view" ]; then ${view}; exit 0; fi`,
       `printf '%s\\n' "$*" >> "${temp}/calls"`,
+      disableFails ? 'exit 1' : 'exit 0',
       '',
     ].join('\n'));
     fs.chmodSync(path.join(temp, 'gh'), 0o755);
     const result = runBash(stepBlock(step, 'run'), {
       env: { PATH: `${temp}${path.delimiter}${process.env.PATH ?? ''}`, GH_REPO: 'Northglass-Labs/idle', PR_NUMBER: '90' },
     });
-    assert.equal(result.status, 0, `${result.stdout}${result.stderr}`);
+    assert.equal(result.status === 0, succeeds, `${stepName(step)}, ${label}: ${result.stdout}${result.stderr}`);
     const calls = fs.existsSync(path.join(temp, 'calls'))
       ? fs.readFileSync(path.join(temp, 'calls'), 'utf8').split('\n').filter(Boolean)
       : [];
-    assert.deepEqual(calls, expectedCalls);
+    assert.deepEqual(calls, expectedCalls, `${stepName(step)}, ${label}`);
+  }
+});
+
+test('the summary says auto-merge is off only when it was turned off', () => {
+  const say = jobSteps(read(MERGE), 'decide').find(candidate => stepName(candidate) === 'Say what happened');
+  assert.ok(say.includes('\n          TURN_ON: ${{ steps.turnon.outcome }}\n          TURN_OFF: ${{ steps.turnoff.outcome }}\n'));
+  const turnOn = jobSteps(read(MERGE), 'decide').find(candidate => stepName(candidate) === ENABLE);
+  assert.match(turnOn, /^ {8}id: turnon$/m);
+  for (const [eligible, decideOutcome, turnOnOutcome, turnOff, expected, forbidden] of [
+    ['true', 'success', 'success', 'skipped', /Auto-merge is on for /, /off|may still/],
+    ['true', 'success', 'failure', 'skipped', /Auto-merge was not turned on for .*: turning it on ended failure/, /is on for|may still/],
+    ['false', 'success', 'skipped', 'success', /Auto-merge is off for .* \(no alert\)\./, /may still/],
+    ['false', 'success', 'skipped', 'failure', /may still be on/, /is off/],
+    ['', 'failure', 'skipped', 'success', /Auto-merge is off for .*: the decision step ended failure/, /may still/],
+    ['', 'failure', 'skipped', 'failure', /may still be on/, /is off/],
+  ]) {
+    const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'idle-dependabot-say-'));
+    const summary = path.join(temp, 'summary');
+    fs.writeFileSync(summary, '');
+    const result = runBash(stepBlock(say, 'run'), {
+      env: {
+        PATH: process.env.PATH ?? '',
+        ELIGIBLE: eligible,
+        REASON: eligible === 'true' ? 'a patch or minor security update from 8.22.0 to 8.23.1' : 'no alert',
+        DECIDE: decideOutcome,
+        TURN_ON: turnOnOutcome,
+        TURN_OFF: turnOff,
+        PR_URL: 'https://github.com/Northglass-Labs/idle/pull/90',
+        GITHUB_STEP_SUMMARY: summary,
+      },
+    });
+    assert.equal(result.status, 0, `${result.stdout}${result.stderr}`);
+    const text = fs.readFileSync(summary, 'utf8');
+    assert.match(text, expected, `${eligible}/${decideOutcome}/${turnOff}`);
+    assert.doesNotMatch(text, forbidden, `${eligible}/${decideOutcome}/${turnOff}`);
   }
 });
 
