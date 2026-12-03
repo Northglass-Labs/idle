@@ -126,7 +126,7 @@
     "shell-quote": "^1.11.0",
     "tmp": "^0.2.5",
     "tweetnacl": "^1.0.3",
-    "ws": "^8.21.0",
+    "ws": "^8.23.0",
     "zod": "^4.6.6"
   },
   "devDependencies": {
