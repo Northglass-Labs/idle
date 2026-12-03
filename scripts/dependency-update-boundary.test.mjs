@@ -226,7 +226,15 @@ test('dependency policy stays at or above every reviewed advisory fix', () => {
     [3, 6, 0],
     'stream-json',
   );
-  assert.equal(manifest.resolutions.tar, '^7.5.21');
+  // tar 8 fixes the December advisories (8.0.2 the last of them). The
+  // server's package contract is tar's only consumer: it extracts the
+  // tarballs npm pack writes, with tar.x({ file, cwd, strict }).
+  assert.equal(manifest.resolutions.tar, '^8.0.4');
+  assertVersionAtLeast(readLockedVersion('tar'), [8, 0, 4], 'tar');
+  // ws 8.23.0 fixes GHSA-37g9-w4hg-h9qr. The resolution sets the floor, so a
+  // regenerated lockfile cannot fall back to 8.21 or 8.22.
+  assert.equal(manifest.resolutions.ws, '^8.23.0');
+  assertVersionAtLeast(readLockedVersion('ws'), [8, 23, 0], 'ws');
   assert.equal(appManifest.devDependencies.sharp, '^0.35.4');
   assert.equal(appManifest.dependencies.mermaid, '11.17.2');
   assert.equal(appManifest.dependencies.zod, '^4.6.6');
@@ -243,7 +251,7 @@ test('dependency policy stays at or above every reviewed advisory fix', () => {
   assert.equal(serverManifest.dependencies.fastify, '^5.12.6');
   assert.equal(serverManifest.dependencies.sharp, '^0.35.4');
   assert.equal(serverManifest.dependencies.zod, '^4.6.6');
-  assert.equal(serverManifest.devDependencies.tar, '^7.5.21');
+  assert.equal(serverManifest.devDependencies.tar, '^8.0.4');
   assert.equal(wireManifest.dependencies.zod, '^4.6.6');
   assert.match(
     fs.readFileSync(path.join(repoRoot, 'yarn.lock'), 'utf8'),
@@ -278,6 +286,30 @@ const LOCKFILE_ADVISORY_RANGES = [
   ['stream-json', 'GHSA-528h-pc64-c93x', '<= 3.4.0'],
   ['stream-json', 'GHSA-mjw6-4jj6-33hc', '< 3.6.0'],
   ['stream-json', 'GHSA-hqr4-qq8f-hg3x', '<= 3.5.0'],
+  ['tar', 'GHSA-25mm-r35j-6hgm', '>= 7.5.22, < 8.0.0'],
+  ['tar', 'GHSA-98v3-7xjr-fg83', '>= 7.5.22, < 8.0.0'],
+  ['tar', 'GHSA-3wwj-8j6r-q339', '>= 7.5.5, < 8.0.0'],
+  ['tar', 'GHSA-4pf9-5fpx-xmr6', '>= 7.5.5, < 8.0.0'],
+  ['tar', 'GHSA-6wwr-g865-f46r', '>= 7.5.22, < 8.0.0'],
+  ['tar', 'GHSA-gvrf-jx37-rjv5', '< 8.0.0'],
+  ['tar', 'GHSA-hqgx-p3r3-2cfg', '< 8.0.0'],
+  ['tar', 'GHSA-jmj2-9c5q-vw73', '>= 7.5.5, < 8.0.0'],
+  ['tar', 'GHSA-mhqm-9wj8-w7r4', '< 8.0.0'],
+  ['tar', 'GHSA-ph3c-p786-j4rp', '>= 7.0.0, < 7.5.24'],
+  ['tar', 'GHSA-72fp-85cc-g945', '>= 7.5.22, < 8.0.0'],
+  ['tar', 'GHSA-7c32-79xj-j3jp', '< 8.0.2'],
+  ['tar', 'GHSA-ffhw-4r4q-5cwv', '< 8.0.0'],
+  ['tar', 'GHSA-mpg7-vg3p-wc3m', '< 8.0.0'],
+  ['tar', 'GHSA-p96f-8xj2-g85p', '>= 7.0.0, < 8.0.0'],
+  ['tar', 'GHSA-qv2w-fc3h-pm27', '< 8.0.0'],
+  ['tar', 'GHSA-rgjp-p5j7-w36x', '>= 7.5.0, < 8.0.0'],
+  ['tar', 'GHSA-wpwg-r92p-fjjh', '< 8.0.0'],
+  ['tar', 'GHSA-9hmx-4f52-v64x', '< 8.0.0'],
+  ['tar', 'GHSA-xm6h-2993-3ch9', '< 8.0.0'],
+  ['ws', 'GHSA-37g9-w4hg-h9qr', '< 5.2.8'],
+  ['ws', 'GHSA-37g9-w4hg-h9qr', '>= 6.0.0, < 6.2.7'],
+  ['ws', 'GHSA-37g9-w4hg-h9qr', '>= 7.0.0, < 7.5.14'],
+  ['ws', 'GHSA-37g9-w4hg-h9qr', '>= 8.0.0, < 8.23.0'],
 ];
 
 test('advisory ranges compare prerelease, boundary, and older-line versions', () => {
