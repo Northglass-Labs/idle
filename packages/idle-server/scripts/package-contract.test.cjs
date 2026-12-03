@@ -135,6 +135,30 @@ async function packAndExtract(
   };
 }
 
+// npm audit counts vulnerable packages, not advisories, and a package that is
+// vulnerable only through one it depends on counts too. Name each, so a
+// failure says which package to fix.
+function assertNoHighOrCriticalAudit(audit, label) {
+  assert.equal(audit.error, undefined, `${label} audit must launch`);
+  assert.ok(
+    audit.status === 0 || audit.status === 1,
+    `${label} audit exited unexpectedly: ${audit.stderr}`,
+  );
+
+  const output = audit.stdout ?? '';
+  const jsonEnd = output.lastIndexOf('}');
+  assert.notEqual(jsonEnd, -1, `${label} audit must return JSON`);
+  const report = JSON.parse(output.slice(0, jsonEnd + 1));
+  const findings = Object.values(report.vulnerabilities ?? {})
+    .filter(entry => entry.severity === 'critical' || entry.severity === 'high')
+    .map(entry => `${entry.name} (${entry.severity}, via ${entry.via
+      .map(via => (typeof via === 'string' ? via : via.url ?? via.title))
+      .join(', ')})`)
+    .sort();
+  assert.equal(report.metadata?.vulnerabilities?.critical, 0, `${label}: ${findings.join('; ')}`);
+  assert.equal(report.metadata?.vulnerabilities?.high, 0, `${label}: ${findings.join('; ')}`);
+}
+
 function auditPackedConsumer({ consumerRoot, tarballs }) {
   fs.mkdirSync(consumerRoot, { recursive: true });
   fs.writeFileSync(
@@ -164,18 +188,85 @@ function auditPackedConsumer({ consumerRoot, tarballs }) {
     '--omit=dev',
     '--json',
   ], npmOptions);
-  assert.equal(audit.error, undefined, 'packed consumer audit must launch');
-  assert.ok(
-    audit.status === 0 || audit.status === 1,
-    `packed consumer audit exited unexpectedly: ${audit.stderr}`,
-  );
+  assertNoHighOrCriticalAudit(audit, 'packed consumer');
+}
 
-  const output = audit.stdout ?? '';
-  const jsonEnd = output.lastIndexOf('}');
-  assert.notEqual(jsonEnd, -1, 'packed consumer audit must return JSON');
-  const report = JSON.parse(output.slice(0, jsonEnd + 1));
-  assert.equal(report.metadata?.vulnerabilities?.critical, 0);
-  assert.equal(report.metadata?.vulnerabilities?.high, 0);
+function installedPackageDirectories(nodeModulesRoot, found = []) {
+  if (!fs.existsSync(nodeModulesRoot)) return found;
+  for (const entry of fs.readdirSync(nodeModulesRoot, { withFileTypes: true })) {
+    if (!entry.isDirectory() || entry.name === '.bin') continue;
+    const entryPath = path.join(nodeModulesRoot, entry.name);
+    if (entry.name.startsWith('@')) {
+      installedPackageDirectories(entryPath, found);
+      continue;
+    }
+    if (fs.existsSync(path.join(entryPath, 'package.json'))) found.push(entryPath);
+    installedPackageDirectories(path.join(entryPath, 'node_modules'), found);
+  }
+  return found;
+}
+
+// The CLI bundles its relay socket client (packages/idle-cli/scripts/
+// inlined-runtime.cjs). The installed graph must hold no copy of it, whose ws
+// range a consumer's npm would resolve, and the CLI's own ws must be a fixed
+// release; the bundled code imports that one.
+function assertPackedSocketClient(consumerRoot) {
+  const installed = installedPackageDirectories(path.join(consumerRoot, 'node_modules'))
+    .map(directory => readJson(path.join(directory, 'package.json')).name);
+  for (const name of ['socket.io-client', 'engine.io-client']) {
+    assert.equal(installed.includes(name), false, `the packed consumer must not install ${name}`);
+  }
+  const cliRootInConsumer = path.join(consumerRoot, 'node_modules', 'idle-coder');
+  const ws = readJson(require.resolve('ws/package.json', { paths: [cliRootInConsumer] }));
+  const [major, minor] = ws.version.split('.').map(Number);
+  assert.ok(major === 8 && minor >= 23, `the CLI's ws must be 8.23 or later, found ${ws.version}`);
+  return ws.version;
+}
+
+// Bundled code is outside the graph npm audits in a consumer, so audit the
+// exact versions the CLI build bundles, with the ws the bundle runs on.
+function auditInlinedCliRuntime({ auditRoot, wsVersion }) {
+  const { inlinedRuntimePackages } = require(path.join(cliRoot, 'scripts', 'inlined-runtime.cjs'));
+  const bundled = inlinedRuntimePackages(cliRoot);
+  assert.ok(bundled.length > 0, 'the CLI must report what it bundles');
+  const exact = Object.fromEntries(bundled.map(({ name, version }) => [name, version]));
+  fs.mkdirSync(auditRoot, { recursive: true });
+  fs.writeFileSync(
+    path.join(auditRoot, 'package.json'),
+    `${JSON.stringify({
+      name: 'idle-cli-bundled-runtime',
+      private: true,
+      dependencies: exact,
+      overrides: { ...exact, ws: wsVersion },
+    }, null, 2)}\n`,
+  );
+  const npm = resolveNpmInvocation();
+  const npmOptions = {
+    cwd: auditRoot,
+    encoding: 'utf8',
+    env: { ...process.env, npm_config_loglevel: 'error' },
+    maxBuffer: 64 * 1024 * 1024,
+  };
+  execFileSync(npm.file, [
+    ...npm.args,
+    'install',
+    '--package-lock-only',
+    '--ignore-scripts',
+    '--no-audit',
+    '--no-fund',
+  ], npmOptions);
+  const lock = readJson(path.join(auditRoot, 'package-lock.json'));
+  for (const [name, version] of Object.entries(exact)) {
+    assert.equal(lock.packages[`node_modules/${name}`]?.version, version, `${name} must be audited at the bundled version`);
+  }
+  const audit = spawnSync(npm.file, [
+    ...npm.args,
+    'audit',
+    '--package-lock-only',
+    '--omit=dev',
+    '--json',
+  ], npmOptions);
+  assertNoHighOrCriticalAudit(audit, 'bundled CLI runtime');
 }
 
 function assertOnlyAllowedPaths(files, allowed, label) {
@@ -393,6 +484,11 @@ test('published runtimes bundle their reviewed dependency compatibility graph', 
   assert.deepEqual(cliPackage.bundleDependencies, [
     '@anthropic-ai/sandbox-runtime',
   ]);
+  // The relay socket client is compiled into the CLI's dist instead, so npm
+  // never resolves engine.io-client's ws range for a consumer.
+  assert.equal(cliPackage.dependencies['socket.io-client'], undefined);
+  assert.equal(cliPackage.devDependencies['socket.io-client'], '^4.8.1');
+  assert.equal(cliPackage.dependencies.ws, '^8.23.0');
   assert.match(
     serverPackage.scripts.prepack,
     /patch-packed-runtime-dependencies\.cjs \.\/node_modules server/,
@@ -786,6 +882,8 @@ test('actual npm tarballs contain licenses and no private build artifacts', asyn
     consumerRoot,
     tarballs: [server.tarball, cli.tarball],
   });
+  const wsVersion = assertPackedSocketClient(consumerRoot);
+  auditInlinedCliRuntime({ auditRoot: path.join(tempRoot, 'bundled-runtime'), wsVersion });
   assertPackedNativeZod4(server, cli);
   assertPackedTypeConsumer(consumerRoot);
 
