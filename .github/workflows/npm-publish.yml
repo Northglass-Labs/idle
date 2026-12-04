@@ -40,6 +40,10 @@ concurrency:
   group: npm-publish-${{ inputs.package }}
   cancel-in-progress: false
 
+# Each job is granted only what it needs.
+permissions:
+  contents: read
+
 jobs:
   publish:
     if: github.ref == 'refs/heads/main'
@@ -50,13 +54,13 @@ jobs:
       id-token: write   # REQUIRED — lets npm verify this workflow's OIDC identity
       contents: read
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           # Build the exact protected-main commit that authorized this run.
           ref: ${{ github.sha }}
           persist-credentials: false
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           # Node 24 includes an OIDC-capable npm. Keep that toolchain fixed for
           # the entire job instead of mutating the package manager in place.

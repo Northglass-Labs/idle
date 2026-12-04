@@ -2,6 +2,8 @@
 
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { scanText } from './opsec-boundary.mjs';
 
 const CORPORATE_EMAIL = 'hello@northglass.io';
@@ -24,7 +26,11 @@ const UPSTREAM_BRAND_PATTERN = new RegExp([
   ['slo', 'pus'].join(''),
   ['han', 'dy-server'].join(''),
 ].join('|'), 'i');
-const EMAIL_PATTERN = /[a-z0-9._%+-]+@([a-z0-9.-]+\.[a-z]{2,})/gi;
+// An address is a local part, then a host name whose labels are never empty
+// and whose last label is a word. A compare link between two package tags,
+// such as compare/engine.io@6.6.11...engine.io@6.6.13, has an empty label and
+// a numeric last label, so it is not an address; an address beside one is.
+const EMAIL_PATTERN = /[a-z0-9._%+-]+@((?:[a-z0-9-]+\.)+[a-z]{2,})/gi;
 const CONTROL_PATTERN = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
 const MAX_METADATA_BYTES = 16 * 1024 * 1024;
 
@@ -234,19 +240,94 @@ function scan(commitIds) {
   return 0;
 }
 
+// A commit Dependabot pushed itself: one parent, Dependabot's exact author
+// header, GitHub's exact committer header, and Dependabot's exact sign-off.
+// Headers are self-asserted, so this is a shape check; the trusted workflow
+// pairs it with GitHub's record that Dependabot opened the pull request and
+// pushed this head.
+function isDependabotOwnCommit(commitId) {
+  const object = parseObject(objectBytes('commit', commitId));
+  const authors = [];
+  const committers = [];
+  let parents = 0;
+  for (const header of object.headers) {
+    if (header.key === 'author') authors.push(parseIdentity(header.value));
+    else if (header.key === 'committer') committers.push(parseIdentity(header.value));
+    else if (header.key === 'parent') parents += 1;
+  }
+  return (
+    parents === 1 &&
+    isGitHubWrittenDependabotCommit(authors, committers) &&
+    object.message.split('\n').includes(DEPENDABOT_SIGN_OFF)
+  );
+}
+
+// Dependabot's own description of a single update, read from the signed commit
+// rather than from the pull request's title, which anyone with write access can
+// edit: exactly one "Bumps [name](url) from A to B." line with plain versions,
+// and an updated-dependencies block naming that one package at B.
+const DEPENDABOT_BUMP = /^Bumps \[([^\]\s]+)\]\([^()\s]*\) from v?(\d+)\.(\d+)\.(\d+) to v?(\d+)\.(\d+)\.(\d+)\.$/;
+
+function dependabotUpdate(message) {
+  const lines = message.split('\n');
+  const bumps = lines.filter((line) => line.startsWith('Bumps '));
+  const match = bumps.length === 1 ? DEPENDABOT_BUMP.exec(bumps[0]) : null;
+  if (!match) return null;
+  const [, name, ...parts] = match;
+  const [fromMajor, fromMinor, fromPatch, toMajor, toMinor, toPatch] = parts.map(Number);
+  const to = `${toMajor}.${toMinor}.${toPatch}`;
+  const names = lines.filter((line) => line.startsWith('- dependency-name: '));
+  const versions = lines.filter((line) => line.startsWith('  dependency-version: '));
+  if (names.length !== 1 || names[0] !== `- dependency-name: ${name}`) return null;
+  if (versions.length !== 1 || versions[0] !== `  dependency-version: ${to}`) return null;
+  // npm's ^ range treats a new major as breaking, a new minor below 1.0, and
+  // any new version below 0.1.
+  if (toMajor !== fromMajor) return null;
+  if (fromMajor === 0 && toMinor !== fromMinor) return null;
+  if (fromMajor === 0 && fromMinor === 0) return null;
+  if ((toMinor - fromMinor || toPatch - fromPatch) <= 0) return null;
+  return { name, from: `${fromMajor}.${fromMinor}.${fromPatch}`, to };
+}
+
+function dependabotOnly(commitIds) {
+  if (
+    commitIds.length !== 1 ||
+    !isDependabotOwnCommit(commitIds[0]) ||
+    !dependabotUpdate(parseObject(objectBytes('commit', commitIds[0])).message)
+  ) {
+    console.error('The range is not one Dependabot commit describing a patch or minor update (metadata values suppressed)');
+    return 1;
+  }
+  const issues = [];
+  for (const commitId of commitIds) scanCommit(commitId, issues);
+  scanRefs(new Set(commitIds), issues);
+  if (issues.length > 0) {
+    printIssues(issues);
+    return 1;
+  }
+  console.log(`every commit in the range is Dependabot's own (${commitIds.length})`);
+  return 0;
+}
+
+function rangeCommits(baseValue, headValue) {
+  const base = resolveCommit(baseValue);
+  const head = resolveCommit(headValue);
+  const result = git(['rev-list', '--reverse', `${base}..${head}`]);
+  return result.stdout.split(/\r?\n/).filter(Boolean);
+}
+
 function usage() {
-  console.error('usage: check-public-git-metadata.mjs --range <base> <head> | --root <head>');
+  console.error('usage: check-public-git-metadata.mjs --range <base> <head> | --root <head> | --dependabot-only <base> <head>');
   return 2;
 }
 
 function main() {
   const args = process.argv.slice(2);
   if (args.length === 3 && args[0] === '--range') {
-    const base = resolveCommit(args[1]);
-    const head = resolveCommit(args[2]);
-    const result = git(['rev-list', '--reverse', `${base}..${head}`]);
-    const commits = result.stdout.split(/\r?\n/).filter(Boolean);
-    return scan(commits);
+    return scan(rangeCommits(args[1], args[2]));
+  }
+  if (args.length === 3 && args[0] === '--dependabot-only') {
+    return dependabotOnly(rangeCommits(args[1], args[2]));
   }
   if (args.length === 2 && args[0] === '--root') {
     return scan([resolveCommit(args[1])]);
@@ -254,9 +335,13 @@ function main() {
   return usage();
 }
 
-try {
-  process.exitCode = main();
-} catch (error) {
-  console.error(error instanceof Error ? error.message : 'Public Git metadata check failed unexpectedly');
-  process.exitCode = 2;
+export { dependabotUpdate };
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  try {
+    process.exitCode = main();
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : 'Public Git metadata check failed unexpectedly');
+    process.exitCode = 2;
+  }
 }

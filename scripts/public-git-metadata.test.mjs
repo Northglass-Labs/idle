@@ -381,3 +381,123 @@ test('range scan rejects identity data hidden in auxiliary commit headers', () =
     assert.doesNotMatch(output, /PRIVATE_HEADER|personal\.invalid/i);
   });
 });
+
+// Writes a chain of exact commit objects on the fixture base, so each header
+// reaches the scanner byte for byte, and runs one mode over base..last.
+function runRawChain(mode, commits) {
+  return withRepo((root) => {
+    const base = git(root, ['rev-parse', 'HEAD']);
+    const tree = git(root, ['rev-parse', 'HEAD^{tree}']);
+    let head = base;
+    for (const {
+      authors = [DEPENDABOT_AUTHOR],
+      committers = [GITHUB_SERVICE_IDENTITY],
+      extraParents = [],
+      message,
+    } of commits) {
+      head = writeObject(root, 'commit', [
+        `tree ${tree}`,
+        `parent ${head}`,
+        ...extraParents.map(() => `parent ${base}`),
+        ...authors.map((author) => `author ${author} 1700000000 +0000`),
+        ...committers.map((committer) => `committer ${committer} 1700000000 +0000`),
+        '',
+        message,
+      ].join('\n'), { literally: true });
+    }
+    const result = run(root, [mode, base, head]);
+    return { status: result.status, output: `${result.stdout}\n${result.stderr}` };
+  });
+}
+
+// Dependabot's message for a single update, as it writes it: the title, the
+// "Bumps" line, the updated-dependencies block and its sign-off.
+function updateMessage({ name = 'x', from = '1.0.0', to = '1.0.1', yamlName = name, yamlVersion = to, extraBumps = [], links = [] } = {}) {
+  return [
+    `chore(deps): bump ${name} from ${from} to ${to}`,
+    '',
+    `Bumps [${name}](https://github.com/example/${name}) from ${from} to ${to}.`,
+    ...extraBumps,
+    '- [Release notes](https://github.com/example/x/releases)',
+    ...links,
+    '',
+    '---',
+    'updated-dependencies:',
+    `- dependency-name: ${yamlName}`,
+    `  dependency-version: ${yamlVersion}`,
+    '  dependency-type: indirect',
+    '...',
+    '',
+    DEPENDABOT_SIGN_OFF,
+    '',
+  ].join('\n');
+}
+
+test('only one Dependabot commit describing a patch or minor update counts as a Dependabot update', () => {
+  for (const update of [
+    {},
+    { name: '@scope/pkg', from: '2.3.4', to: '2.4.0' },
+    { name: 'engine.io', from: '6.6.11', to: '6.6.13' },
+    { from: '0.4.1', to: '0.4.2' },
+  ]) {
+    const result = runRawChain('--dependabot-only', [{ message: updateMessage(update) }]);
+    assert.equal(result.status, 0, `${JSON.stringify(update)}\n${result.output}`);
+    assert.match(result.output, /Dependabot's own/);
+  }
+
+  const own = { message: updateMessage() };
+  const privateEmail = ['owner', '@', 'personal.invalid'].join('');
+  const rejected = [
+    ['an empty range', []],
+    ['two commits', [own, own]],
+    ['a person\'s commit after Dependabot\'s', [own, { authors: [CONTRIBUTOR], committers: [CONTRIBUTOR], message: 'fix: adjust the lock\n' }]],
+    ['Dependabot\'s author with a person as committer', [{ ...own, committers: [CONTRIBUTOR] }]],
+    ['GitHub\'s committer with a person as author', [{ ...own, authors: [CONTRIBUTOR] }]],
+    ['no Dependabot sign-off', [{ message: updateMessage().replace(`${DEPENDABOT_SIGN_OFF}\n`, '') }]],
+    ['a merge commit', [{ ...own, extraParents: [1] }]],
+    ['a major version', [{ message: updateMessage({ from: '7.5.22', to: '8.0.2' }) }]],
+    ['a 0.x minor version', [{ message: updateMessage({ from: '0.4.1', to: '0.5.0' }) }]],
+    ['a 0.0.x version', [{ message: updateMessage({ from: '0.0.3', to: '0.0.4' }) }]],
+    ['a downgrade', [{ message: updateMessage({ from: '1.2.0', to: '1.1.9' }) }]],
+    ['a prerelease', [{ message: updateMessage({ to: '1.0.1-rc.1' }) }]],
+    ['two updates', [{ message: updateMessage({ extraBumps: ['Bumps [y](https://github.com/example/y) from 1.0.0 to 1.0.1.'] }) }]],
+    ['a block naming another package', [{ message: updateMessage({ yamlName: 'y' }) }]],
+    ['a block with another version', [{ message: updateMessage({ yamlVersion: '1.0.2' }) }]],
+    ['no updated-dependencies block', [{ message: `chore(deps): bump x from 1.0.0 to 1.0.1\n\nBumps [x](https://github.com/example/x) from 1.0.0 to 1.0.1.\n\n${DEPENDABOT_SIGN_OFF}\n` }]],
+    ['an unapproved address beside the sign-off', [{ message: `${updateMessage()}Reported-by: PRIVATE_MARKER <${privateEmail}>\n` }]],
+  ];
+  for (const [label, commits] of rejected) {
+    const result = runRawChain('--dependabot-only', commits);
+    assert.notEqual(result.status, 0, label);
+    assert.doesNotMatch(result.output, /PRIVATE_MARKER|personal\.invalid/i, label);
+  }
+});
+
+test('a compare link between two package tags is not read as an address, and an address beside one still is', () => {
+  // Dependabot links the commits between two tags. A monorepo's tags carry
+  // the package name, so the link reads name@old...name@new.
+  for (const [update, link] of [
+    [{ name: 'engine.io', from: '6.6.11', to: '6.6.13' }, '- [Commits](https://github.com/example/socket.io/compare/engine.io@6.6.11...engine.io@6.6.13)'],
+    [{ name: '@scope/pkg', from: '2.3.4', to: '2.4.0' }, '- [Commits](https://github.com/example/pkg/compare/@scope/pkg@2.3.4...@scope/pkg@2.4.0)'],
+    [{ name: 'x', from: '1.0.0', to: '1.0.1' }, '- [Commits](https://github.com/example/x/compare/x@v1.0.0...x@v1.0.1)'],
+  ]) {
+    for (const mode of ['--range', '--dependabot-only']) {
+      const result = runRawChain(mode, [{ message: updateMessage({ ...update, links: [link] }) }]);
+      assert.equal(result.status, 0, `${mode} ${link}\n${result.output}`);
+    }
+  }
+
+  const privateEmail = ['owner', '@', 'personal.invalid'].join('');
+  for (const link of [
+    `- [Commits](https://github.com/example/x/compare/x@1.0.0...${privateEmail})`,
+    `- [Commits](https://github.com/example/x/compare/x@1.0.0...x@1.0.1) ${privateEmail}`,
+    `- [Commits](https://github.com/example/x/compare/x@1.0.0...x@1.0.1)${privateEmail}`,
+  ]) {
+    for (const mode of ['--range', '--dependabot-only']) {
+      const result = runRawChain(mode, [{ message: updateMessage({ links: [link] }) }]);
+      assert.notEqual(result.status, 0, `${mode}: an address beside a compare link`);
+      assert.match(result.output, /commit-metadata:unapproved-email|not one Dependabot commit/);
+      assert.doesNotMatch(result.output, /personal\.invalid/i);
+    }
+  }
+});
