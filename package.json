@@ -68,7 +68,7 @@
         "axios": "^1.20.0",
         "body-parser": "^2.4.0",
         "defu": "^6.1.5",
-        "dompurify": "^3.4.17",
+        "dompurify": "^3.5.1",
         "engine.io": "^6.6.10",
         "fast-uri": "^3.1.9",
         "fast-xml-parser": "^5.12.0",
